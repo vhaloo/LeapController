@@ -1,0 +1,57 @@
+{
+  "general": {
+    "enabled": true,
+    "start_minimized": false,
+    "tracking_mode": "desktop",
+    "show_overlay": true,
+    "sound_feedback": true,
+    "show_notifications": true
+  },
+  "cursor": {
+    "sensitivity": 1.5,
+    "smoothing": 0.3,
+    "dead_zone": 3,
+    "acceleration": 1.0,
+    "confined_to_screen": true
+  },
+  "gestures": {
+    "pinch_engage": 0.7,
+    "pinch_release": 0.3,
+    "pinch_smoothing": 0.5,
+    "grab_threshold": 0.8,
+    "open_threshold": 0.4,
+    "drag_delay": 0.15,
+    "double_click_window": 0.4,
+    "scroll_sensitivity": 0.05,
+    "zoom_sensitivity": 0.02,
+    "right_click_finger": "middle",
+    "exit_hold_time": 2.0
+  },
+  "interaction_box": {
+    "x_min": -150,
+    "x_max": 150,
+    "y_min": 100,
+    "y_max": 350,
+    "z_min": -100,
+    "z_max": 100
+  },
+  "overlay": {
+    "enabled": true,
+    "opacity": 0.7,
+    "hand_color": "#00ff88",
+    "joint_color": "#ffffff",
+    "bone_color": "#00cc66",
+    "background_color": "#1a1a2e",
+    "size": 220,
+    "position": "bottom_right",
+    "show_confidence": true,
+    "show_gestures": true
+  },
+  "profiles": {
+    "active": "Default"
+  },
+  "keybinds": {
+    "toggle_tracking": "ctrl+alt+l",
+    "toggle_overlay": "ctrl+alt+o"
+  }
+}
