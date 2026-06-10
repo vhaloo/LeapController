@@ -18,7 +18,7 @@ from src.gui.styles import COLORS, FONTS, apply_dark_theme
 logger = logging.getLogger(__name__)
 
 APP_NAME = "LeapController"
-APP_VERSION = "0.0.1"
+APP_VERSION = "0.0.2"
 APP_DESCRIPTION = (
     "Hands-free mouse & gesture control powered by Leap Motion.\n"
     "Navigate your desktop with natural hand movements —\n"

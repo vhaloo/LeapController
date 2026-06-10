@@ -18,7 +18,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.0.0"
+__version__ = "0.0.2"
 
 
 # ------------------------------------------------------------------

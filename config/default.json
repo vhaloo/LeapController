@@ -9,12 +9,16 @@
   },
   "cursor": {
     "sensitivity": 1.5,
+    "sensitivity_x": 1.5,
+    "sensitivity_y": 1.5,
     "smoothing": 0.3,
     "dead_zone": 3,
     "acceleration": 1.0,
     "confined_to_screen": true
   },
   "gestures": {
+    "click_mode": "pinch",
+    "right_click_finger": "middle",
     "pinch_engage": 0.7,
     "pinch_release": 0.3,
     "pinch_smoothing": 0.5,
@@ -24,8 +28,9 @@
     "double_click_window": 0.4,
     "scroll_sensitivity": 0.05,
     "zoom_sensitivity": 0.02,
-    "right_click_finger": "middle",
-    "exit_hold_time": 2.0
+    "exit_hold_time": 2.0,
+    "wall_z_threshold": -30.0,
+    "wall_z_hysteresis": 15.0
   },
   "interaction_box": {
     "x_min": -150,

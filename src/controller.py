@@ -165,7 +165,11 @@ class LeapMouseController(_BaseListener):
         x_max = self.config.get("interaction_box.x_max", 150)
         y_min = self.config.get("interaction_box.y_min", 100)
         y_max = self.config.get("interaction_box.y_max", 350)
-        sensitivity = self.config.get("cursor.sensitivity", 1.5)
+        
+        # Split X/Y sensitivity support with global fallback
+        global_sens = self.config.get("cursor.sensitivity", 1.5)
+        sensitivity_x = self.config.get("cursor.sensitivity_x", global_sens)
+        sensitivity_y = self.config.get("cursor.sensitivity_y", global_sens)
 
         # Normalise to [0, 1]
         norm_x = (palm_x - x_min) / (x_max - x_min) if x_max != x_min else 0.5
@@ -176,8 +180,8 @@ class LeapMouseController(_BaseListener):
 
         # Apply sensitivity around centre
         centre = 0.5
-        norm_x = centre + (norm_x - centre) * sensitivity
-        norm_y = centre + (norm_y - centre) * sensitivity
+        norm_x = centre + (norm_x - centre) * sensitivity_x
+        norm_y = centre + (norm_y - centre) * sensitivity_y
 
         norm_x = max(0.0, min(1.0, norm_x))
         norm_y = max(0.0, min(1.0, norm_y))

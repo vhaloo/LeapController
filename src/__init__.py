@@ -9,6 +9,6 @@ Copyright (c) 2026 Vhaloo
 License: MIT
 """
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 __author__ = "Vhaloo"
 __license__ = "MIT"

@@ -37,7 +37,8 @@ print(f"  Version:  {get_app_version()}")
 # Test config
 cfg = ConfigManager(r"C:\Users\Vhaloo\Documents\LeapController\config")
 cfg.load()
-print(f"  Sensitivity: {cfg.get('cursor.sensitivity')}")
+print(f"  Sensitivity X: {cfg.get('cursor.sensitivity_x')}")
+print(f"  Sensitivity Y: {cfg.get('cursor.sensitivity_y')}")
 print(f"  Smoothing:   {cfg.get('cursor.smoothing')}")
 
 # Test gesture engine

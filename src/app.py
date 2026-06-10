@@ -75,12 +75,12 @@ class LeapControllerApp:
         from .gestures import GestureEngine
         from .controller import LeapMouseController
         from .audio import AudioFeedback
-        from .utils import setup_logging
+        from .utils import setup_logging, get_app_version
 
         # Set up logging
         setup_logging(str(self.log_dir))
 
-        logger.info("Initializing LeapController v1.0.0")
+        logger.info(f"Initializing LeapController v{get_app_version()}")
         logger.info("Project root: %s", self.project_root)
 
         # Configuration
@@ -422,9 +422,10 @@ class LeapControllerApp:
 
     def _print_banner(self):
         """Print startup banner to console."""
+        from .utils import get_app_version
         print()
         print("=" * 62)
-        print("  LeapController v1.0.0")
+        print(f"  LeapController v{get_app_version()}")
         print("  Gesture-Based Mouse Controller for Leap Motion")
         print("=" * 62)
         print()

@@ -24,7 +24,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from src.config_manager import ConfigManager
@@ -110,6 +110,19 @@ def _palm_velocity_magnitude(hand: Any) -> float:
     return 0.0
 
 
+def _thumb_finger_distance(hand: Any, digit_idx: int) -> float:
+    """Euclidean distance in mm between thumb tip and another digit tip."""
+    try:
+        thumb_tip = hand.digits[0].bones[-1].next_joint
+        finger_tip = hand.digits[digit_idx].bones[-1].next_joint
+        dx = thumb_tip.x - finger_tip.x
+        dy = thumb_tip.y - finger_tip.y
+        dz = thumb_tip.z - finger_tip.z
+        return (dx * dx + dy * dy + dz * dz) ** 0.5
+    except Exception:
+        return 999.0
+
+
 # ======================================================================
 # Gesture Engine
 # ======================================================================
@@ -156,6 +169,10 @@ class GestureEngine:
 
         # --- Right-click state ---
         self._right_click_pinch_active: bool = False
+
+        # --- Smoothed strength values for sturdiness ---
+        self._smoothed_pinch_strength: Optional[float] = None
+        self._smoothed_middle_pinch_strength: Optional[float] = None
 
         # --- Scroll state ---
         self._scroll_prev_y: float | None = None
@@ -311,6 +328,8 @@ class GestureEngine:
         self._exit_prev_left_pos = None
         self._exit_prev_right_pos = None
         self._mode = self.MODE_CURSOR
+        self._smoothed_pinch_strength = None
+        self._smoothed_middle_pinch_strength = None
 
         if was_dragging:
             logger.debug("Reset while dragging — implicit drag end")
@@ -428,6 +447,31 @@ class GestureEngine:
     # Cursor mode: click, double-click, drag
     # ------------------------------------------------------------------
 
+    def _update_smoothed_strengths(self, hand: Any | None) -> None:
+        """Update smoothed pinch strength and middle pinch strength for the primary hand."""
+        if hand is None:
+            self._smoothed_pinch_strength = 0.0
+            self._smoothed_middle_pinch_strength = 0.0
+            return
+
+        # 1. Index pinch strength
+        raw_pinch = hand.pinch_strength
+        smoothing = float(self._g("pinch_smoothing", 0.5))
+        if self._smoothed_pinch_strength is None:
+            self._smoothed_pinch_strength = raw_pinch
+        else:
+            self._smoothed_pinch_strength = (1.0 - smoothing) * raw_pinch + smoothing * self._smoothed_pinch_strength
+
+        # 2. Middle pinch strength (calculated from thumb-middle distance)
+        # Distance [20mm, 60mm] mapped to strength [1.0, 0.0]
+        dist = _thumb_finger_distance(hand, 2) # 2 is middle finger
+        raw_middle = 1.0 - (max(20.0, min(60.0, dist)) - 20.0) / 40.0
+        
+        if self._smoothed_middle_pinch_strength is None:
+            self._smoothed_middle_pinch_strength = raw_middle
+        else:
+            self._smoothed_middle_pinch_strength = (1.0 - smoothing) * raw_middle + smoothing * self._smoothed_middle_pinch_strength
+
     def _process_cursor_mode(
         self,
         left_hand: Any | None,
@@ -446,13 +490,43 @@ class GestureEngine:
             primary_hand = left_hand
             secondary_hand = None
 
-        # --- Primary hand pinch: left click / drag ---
-        if primary_hand is not None:
-            events.extend(self._process_primary_pinch(primary_hand, now))
+        click_mode = self._g("click_mode", "pinch")
 
-        # --- Secondary hand pinch: right click (only when primary hand isn't pinching) ---
-        if secondary_hand is not None and not self._pinch_active:
-            events.extend(self._process_secondary_pinch(secondary_hand, now))
+        if primary_hand is not None:
+            # Update smoothed strengths for primary hand
+            self._update_smoothed_strengths(primary_hand)
+            
+            if click_mode == "wall":
+                # Touchscreen wall clicking mode
+                events.extend(self._process_wall_click(primary_hand, now))
+            else:
+                # Normal index-pinch left click / drag
+                events.extend(self._process_primary_pinch(self._smoothed_pinch_strength or 0.0, now))
+
+            # Right click check on primary hand (middle-finger pinch)
+            right_click_finger = self._g("right_click_finger", "middle")
+            if right_click_finger == "middle":
+                # Primary hand middle-finger pinch triggers right click
+                events.extend(self._process_primary_right_pinch(self._smoothed_middle_pinch_strength or 0.0, now))
+        else:
+            # Reset smoothed strengths when no hand is present
+            self._smoothed_pinch_strength = None
+            self._smoothed_middle_pinch_strength = None
+
+            # Handle wall/pinch release if hand is lost
+            if self._pinch_active:
+                events.append(GestureEvent(GestureType.DRAG_END))
+                self._is_dragging = False
+                self._pinch_active = False
+                logger.debug("Primary hand lost — implicit drag end")
+
+        # --- Secondary hand pinch: right click (only when primary hand isn't pinching/dragging) ---
+        # Only active if right_click_finger is configured to left_hand / secondary
+        right_click_finger = self._g("right_click_finger", "middle")
+        if right_click_finger == "left_hand" and secondary_hand is not None and not self._pinch_active:
+            # We can use the secondary hand's index pinch strength
+            raw_sec_pinch = secondary_hand.pinch_strength
+            events.extend(self._process_secondary_pinch(raw_sec_pinch, now))
 
         # --- Flush pending single click if double-click window expired ---
         if self._pending_click and (now - self._pending_click_time) > self._double_click_window:
@@ -462,19 +536,19 @@ class GestureEngine:
 
         return events
 
-    def _process_primary_pinch(self, hand: Any, now: float) -> list[GestureEvent]:
+    def _process_primary_pinch(self, strength: float, now: float) -> list[GestureEvent]:
         """Handle right-hand pinch for left click and drag."""
         events: list[GestureEvent] = []
 
         if not self._pinch_active:
             # Check for pinch activation
-            if self._is_pinching(hand):
+            if strength >= self._pinch_activate:
                 self._pinch_active = True
                 self._pinch_start_time = now
-                logger.debug("Pinch activated (strength=%.2f)", hand.pinch_strength)
+                logger.debug("Pinch activated (strength=%.2f)", strength)
         else:
             # Pinch is active — check for drag or release
-            if self._pinch_released(hand):
+            if strength <= self._pinch_release:
                 # --- Release ---
                 if self._is_dragging:
                     events.append(GestureEvent(GestureType.DRAG_END))
@@ -508,19 +582,60 @@ class GestureEngine:
 
         return events
 
-    def _process_secondary_pinch(self, hand: Any, now: float) -> list[GestureEvent]:
-        """Handle left-hand pinch for right click."""
+    def _process_primary_right_pinch(self, strength: float, now: float) -> list[GestureEvent]:
+        """Handle primary-hand middle finger pinch for right click."""
         events: list[GestureEvent] = []
 
         if not self._right_click_pinch_active:
-            if self._is_pinching(hand):
+            if strength >= self._pinch_activate:
                 self._right_click_pinch_active = True
-                logger.debug("Right-click pinch activated")
+                logger.debug("Right-click middle pinch activated (strength=%.2f)", strength)
         else:
-            if self._pinch_released(hand):
+            if strength <= self._pinch_release:
                 events.append(GestureEvent(GestureType.RIGHT_CLICK))
                 self._right_click_pinch_active = False
-                logger.debug("Right click emitted")
+                logger.debug("Right click emitted (middle pinch)")
+
+        return events
+
+    def _process_secondary_pinch(self, strength: float, now: float) -> list[GestureEvent]:
+        """Handle secondary-hand pinch for right click."""
+        events: list[GestureEvent] = []
+
+        if not self._right_click_pinch_active:
+            if strength >= self._pinch_activate:
+                self._right_click_pinch_active = True
+                logger.debug("Secondary hand right-click pinch activated (strength=%.2f)", strength)
+        else:
+            if strength <= self._pinch_release:
+                events.append(GestureEvent(GestureType.RIGHT_CLICK))
+                self._right_click_pinch_active = False
+                logger.debug("Right click emitted (secondary hand)")
+
+        return events
+
+    def _process_wall_click(self, hand: Any, now: float) -> list[GestureEvent]:
+        """Handle Z-axis touchscreen wall clicking."""
+        events: list[GestureEvent] = []
+        z_val = hand.palm.position.z
+        threshold = float(self._g("wall_z_threshold", -30.0))
+        hysteresis = float(self._g("wall_z_hysteresis", 15.0))
+
+        if not self._pinch_active:
+            # Check for press-in (Z goes below threshold, meaning hand goes forward closer to screen)
+            if z_val <= threshold:
+                self._pinch_active = True
+                self._pinch_start_time = now
+                self._is_dragging = True
+                events.append(GestureEvent(GestureType.DRAG_START))
+                logger.debug("Wall press-in activated (Z=%.2f <= threshold=%.2f)", z_val, threshold)
+        else:
+            # Already pressed in (dragging) — check for pull-back (Z goes above threshold + hysteresis)
+            if z_val >= (threshold + hysteresis):
+                events.append(GestureEvent(GestureType.DRAG_END))
+                self._is_dragging = False
+                self._pinch_active = False
+                logger.debug("Wall pull-back released (Z=%.2f >= threshold+hysteresis=%.2f)", z_val, threshold + hysteresis)
 
         return events
 

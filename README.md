@@ -228,12 +228,16 @@ Settings in `user.json` are merged on top of `default.json` at startup. You can 
   },
   "cursor": {
     "sensitivity": 1.5,
+    "sensitivity_x": 1.5,
+    "sensitivity_y": 1.5,
     "smoothing": 0.3,
     "dead_zone": 3,
     "acceleration": 1.0,
     "confined_to_screen": true
   },
   "gestures": {
+    "click_mode": "pinch",
+    "right_click_finger": "middle",
     "pinch_engage": 0.7,
     "pinch_release": 0.3,
     "pinch_smoothing": 0.5,
@@ -243,8 +247,9 @@ Settings in `user.json` are merged on top of `default.json` at startup. You can 
     "double_click_window": 0.4,
     "scroll_sensitivity": 0.05,
     "zoom_sensitivity": 0.02,
-    "right_click_finger": "middle",
-    "exit_hold_time": 2.0
+    "exit_hold_time": 2.0,
+    "wall_z_threshold": -30.0,
+    "wall_z_hysteresis": 15.0
   },
   "interaction_box": {
     "x_min": -150, "x_max": 150,
@@ -274,13 +279,19 @@ Settings in `user.json` are merged on top of `default.json` at startup. You can 
 
 | Setting | Default | Description |
 |---|---|---|
-| `cursor.sensitivity` | `1.5` | Multiplier for hand-to-screen movement |
-| `cursor.smoothing` | `0.3` | Exponential smoothing factor (0 = none, 1 = max) |
+| `cursor.sensitivity_x` | `1.5` | Horizontal cursor movement speed factor |
+| `cursor.sensitivity_y` | `1.5` | Vertical cursor movement speed factor |
+| `cursor.smoothing` | `0.3` | Exponential smoothing factor (0 = none, 1 = max) for cursor position |
 | `cursor.dead_zone` | `3` | Pixel threshold below which small movements are ignored |
+| `gestures.click_mode` | `"pinch"` | Click activation mode: `"pinch"` (thumb/index pinch) or `"wall"` (touchscreen-like push forward) |
+| `gestures.right_click_finger` | `"middle"` | Right-click trigger mode: `"middle"` (thumb/middle pinch on active hand) or `"left_hand"` (left hand index pinch) |
 | `gestures.pinch_engage` | `0.7` | Pinch strength to trigger a click (0-1) |
 | `gestures.pinch_release` | `0.3` | Pinch strength to release a click (hysteresis) |
-| `gestures.drag_delay` | `0.15` | Seconds to hold pinch before entering drag mode |
-| `gestures.double_click_window` | `0.4` | Max seconds between pinches to register double-click |
+| `gestures.pinch_smoothing` | `0.5` | Click pinch strength smoothing factor to eliminate jitter |
+| `gestures.wall_z_threshold` | `-30.0` | Z-coordinate depth threshold (mm) to trigger a click in wall mode |
+| `gestures.wall_z_hysteresis` | `15.0` | Distance (mm) you must pull your hand back to release a click in wall mode |
+| `gestures.drag_delay` | `0.15` | Seconds to hold pinch/wall touch before entering drag mode |
+| `gestures.double_click_window` | `0.4` | Max seconds between touch/pinches to register double-click |
 | `gestures.exit_hold_time` | `2.0` | Seconds both fists must be held still to trigger exit |
 | `interaction_box.*` | varies | 3D bounding box (mm) defining the active tracking volume |
 | `overlay.position` | `bottom_right` | Screen corner for the overlay (`bottom_right`, `bottom_left`, `top_right`, `top_left`) |
