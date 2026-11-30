@@ -1,408 +1,316 @@
-"""
-Leap Motion mouse controller module.
-
-Maps hand tracking data from the Ultraleap SDK into mouse movements,
-clicks, drags, scrolls, and other desktop input events.
-"""
+"""Map hand poses to display coordinates and apply Windows mouse input."""
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+from collections.abc import Callable
 
-from pynput.mouse import Button, Controller as MouseController
+from .config_manager import ConfigManager
+from .gestures import GestureEngine, GestureEvent, GestureType
+from .tracking import Hand, Point
+from .utils import Rect, combined_rect, display_rects, foreground_title
 
-try:
-    from screeninfo import get_monitors
-
-    _monitors = get_monitors()
-    _SCREEN_W = _monitors[0].width
-    _SCREEN_H = _monitors[0].height
-except Exception:
-    _SCREEN_W = 1920
-    _SCREEN_H = 1080
-
-try:
-    import leap
-except ImportError:
-    leap = None
-
-# Establish a dynamic base class to avoid __class__ closure cell mismatch when calling super() in methods
-_BaseListener = leap.Listener if leap is not None else object
-
-if TYPE_CHECKING:
-    from .config_manager import ConfigManager
-    from .gestures import GestureEngine, GestureEvent
-
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("LeapController.input")
 
 
-class LeapMouseController(_BaseListener):
-    """Receives Leap tracking data and drives the system mouse.
+class WindowsMouse:
+    def __init__(self):
+        from pynput.keyboard import Controller as Keyboard, Key
+        from pynput.mouse import Button, Controller as Mouse
 
-    This is a ``leap.Listener`` subclass when the SDK is available,
-    otherwise it is a plain class (so the module can still be imported
-    for testing/development without the SDK).
+        self.mouse = Mouse()
+        self.keyboard = Keyboard()
+        self.control = Key.ctrl_l
+        self.buttons = {"left": Button.left, "right": Button.right, "middle": Button.middle}
 
-    Parameters
-    ----------
-    config : ConfigManager
-        Application configuration.
-    gesture_engine : GestureEngine
-        Engine that converts raw hand data into gesture events.
-    on_hand_update : callable, optional
-        ``fn(hands_data: list[dict])`` called each frame with
-        simplified hand data suitable for overlay rendering.
-    on_status_change : callable, optional
-        ``fn(status: dict)`` called when something noteworthy happens
-        (mode change, connection, click, drag, exit request, etc.).
-    """
+    def move_to(self, point: tuple[int, int]) -> None:
+        self.mouse.position = point
+
+    def move(self, dx: int, dy: int) -> None:
+        self.mouse.move(dx, dy)
+
+    def press(self, button: str) -> None:
+        self.mouse.press(self.buttons[button])
+
+    def release(self, button: str) -> None:
+        self.mouse.release(self.buttons[button])
+
+    def click(self, button: str) -> None:
+        # Windows recognizes ordinary nearby clicks as a double-click.
+        self.mouse.click(self.buttons[button])
+
+    def wheel(self, steps: int, zoom: bool = False) -> None:
+        if zoom and not ctypes.windll.user32.GetAsyncKeyState(0x11) & 0x8000:
+            self.keyboard.press(self.control)
+            try:
+                self.mouse.scroll(0, steps)
+            finally:
+                self.keyboard.release(self.control)
+        else:
+            self.mouse.scroll(0, steps)
+
+
+class CursorMapper:
+    """Map millimeters to a display and reduce jitter with velocity-adaptive smoothing."""
+
+    def __init__(self, config: ConfigManager, displays: list[Rect] | None = None):
+        self.config = config
+        self._fixed_displays = displays
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.displays = self._fixed_displays or display_rects()
+        self.selected = self.displays if self.config.get("cursor.display") == "all" else self.displays[:1]
+        self.bounds = combined_rect(self.selected)
+        self.reset()
+
+    def reset(self) -> None:
+        self._raw: tuple[float, float] | None = None
+        self._filtered: tuple[float, float] | None = None
+        self._previous_time: float | None = None
+        self._speed = 0.0
+        self.position: tuple[int, int] | None = None
+
+    def _position(self, palm: Point, cursor: dict) -> tuple[float, float]:
+        box = self.config.get("interaction_box")
+        x = (palm.x - box["x_min"]) / (box["x_max"] - box["x_min"])
+        y = (box["y_max"] - palm.y) / (box["y_max"] - box["y_min"])
+        exponent = 1 / cursor["acceleration"]
+        x = self._axis(x, cursor["sensitivity_x"], exponent)
+        y = self._axis(y, cursor["sensitivity_y"], exponent)
+        return self.bounds.x + x * (self.bounds.width - 1), self.bounds.y + y * (self.bounds.height - 1)
+
+    @staticmethod
+    def _axis(value: float, gain: float, exponent: float) -> float:
+        centered = min(1.0, max(-1.0, 2 * value - 1))
+        curved = math.copysign(abs(centered) ** exponent, centered) * gain
+        return min(1.0, max(0.0, (curved + 1) / 2))
+
+    def map(self, palm: Point, now: float) -> tuple[int, int] | None:
+        cursor = self.config.get("cursor")
+        raw = self._position(palm, cursor)
+        smoothing = cursor["smoothing"]
+        if self._filtered is not None and self._raw is not None and self._previous_time is not None and smoothing:
+            dt = min(0.1, max(0.001, now - self._previous_time))
+            diagonal = max(1.0, math.hypot(self.bounds.width, self.bounds.height))
+            speed = math.dist(raw, self._raw) / (dt * diagonal)
+            self._speed += (speed - self._speed) * (1 - math.exp(-2 * math.pi * 4 * dt))
+            cutoff = 2 + 26 * (1 - smoothing) ** 2 + 9 * self._speed
+            weight = 1 - math.exp(-2 * math.pi * cutoff * dt)
+            filtered = tuple(before + weight * (after - before) for before, after in zip(self._filtered, raw))
+        else:
+            filtered = raw
+        self._raw, self._filtered, self._previous_time = raw, filtered, now
+        mapped = self.bounds.clamp(*filtered)
+        if cursor["confined_to_screen"] and len(self.selected) > 1:
+            mapped = min((r.clamp(*filtered) for r in self.selected), key=lambda p: math.dist(p, filtered))
+        # A dead zone must still let the user reach the exact edge of the screen.
+        touches_edge = any(
+            r.x <= mapped[0] < r.x + r.width and r.y <= mapped[1] < r.y + r.height
+            and (mapped[0] in (r.x, r.x + r.width - 1) or mapped[1] in (r.y, r.y + r.height - 1))
+            for r in self.selected
+        )
+        if self.position is None or math.dist(mapped, self.position) > cursor["dead_zone"] or (
+            touches_edge and mapped != self.position and self.bounds.clamp(*raw) == mapped
+        ):
+            self.position = mapped
+            return mapped
+        return None
+
+
+class LeapMouseController:
+    """Serialize frame processing, input pause, and button release."""
 
     def __init__(
         self,
         config: ConfigManager,
         gesture_engine: GestureEngine,
-        on_hand_update: Optional[Callable] = None,
-        on_status_change: Optional[Callable] = None,
-    ) -> None:
-        if leap is not None:
-            super().__init__()
+        on_status_change: Callable[[dict], None] | None = None,
+        *,
+        mouse=None,
+        displays: list[Rect] | None = None,
+        target_window: str | None = None,
+    ):
         self.config = config
         self.gesture_engine = gesture_engine
-        self._on_hand_update = on_hand_update
-        self._on_status_change = on_status_change
-
-        self._mouse = MouseController()
-        self._enabled = True
-        self._connected = False
-        self._tracking = False
-
-        # Cursor smoothing state
-        self._smoothed_x: Optional[float] = None
-        self._smoothed_y: Optional[float] = None
-
-        # Button state
-        self._left_pressed = False
-        self._middle_pressed = False
-
-        # Target window filtering
-        self._target_window: Optional[str] = None
-        self._window_active = True
-
-        # Screen dimensions
-        self._screen_w = _SCREEN_W
-        self._screen_h = _SCREEN_H
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+        self.mapper = CursorMapper(config, displays)
+        self.mouse = WindowsMouse() if mouse is None else mouse
+        self._status = on_status_change or (lambda _: None)
+        self._lock = threading.RLock()
+        self._enabled = config.get("general.enabled")
+        self.target_window = target_window.casefold() if target_window else ""
+        self.waiting_for_window = False
+        self.hands: tuple[Hand, ...] = ()
+        self.primary: Hand | None = None
+        self._buttons: set[str] = set()
+        self._wheel = 0.0
+        self._pan = (0.0, 0.0)
+        self._last_click: tuple[float, tuple[int, int]] | None = None
+        self._output_position: tuple[int, int] | None = None
+        self._last_action = ""
+        self._last_action_until = 0.0
 
     def set_enabled(self, enabled: bool) -> None:
-        """Enable or disable tracking."""
-        if not enabled:
-            self.release_all()
-        self._enabled = enabled
-        logger.info("Tracking %s", "enabled" if enabled else "disabled")
+        with self._lock:
+            self._enabled = enabled
+            if not enabled:
+                self.release_all()
+
+    def switch_mouse(self, mouse, target_window: str | None = None) -> None:
+        with self._lock:
+            self.set_enabled(False)
+            self.mouse = mouse
+            self.target_window = target_window.casefold() if target_window else ""
+            self.waiting_for_window = False
 
     def is_enabled(self) -> bool:
-        """Return whether tracking is currently enabled."""
         return self._enabled
 
     def release_all(self) -> None:
-        """Release any held mouse buttons."""
-        if self._left_pressed:
-            try:
-                self._mouse.release(Button.left)
-            except Exception:
-                pass
-            self._left_pressed = False
-        if self._middle_pressed:
-            try:
-                self._mouse.release(Button.middle)
-            except Exception:
-                pass
-            self._middle_pressed = False
-        self.gesture_engine.reset()
+        with self._lock:
+            for button in tuple(self._buttons):
+                try:
+                    self._release(button)
+                except Exception:
+                    logger.exception("Could not release %s button", button)
+            self.gesture_engine.reset()
+            self.mapper.reset()
+            self._wheel = 0.0
+            self._pan = (0.0, 0.0)
+            self._last_click = None
+            self._output_position = None
+            self._last_action = ""
 
-    def set_target_window(self, name: Optional[str]) -> None:
-        """Set the target window filter (None = all windows)."""
-        self._target_window = name
+    def refresh_displays(self) -> None:
+        with self._lock:
+            self.release_all()
+            self.mapper.refresh()
+
+    def clear_frame(self) -> None:
+        with self._lock:
+            self.hands, self.primary = (), None
+            self.waiting_for_window = False
+            self.release_all()
+
+    def _pick_hand(self, side: str, hands: tuple[Hand, ...]) -> Hand | None:
+        for hand in hands:
+            if self.primary and hand.id == self.primary.id and hand.side == side:
+                return hand
+        return next((hand for hand in hands if hand.side == side), None)
+
+    def process_frame(self, hands: tuple[Hand, ...], now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            old_primary = self.primary
+            self.hands = hands
+            preferred = self.config.get("cursor.preferred_hand")
+            primary = self._pick_hand(preferred, hands)
+            secondary = self._pick_hand("left" if preferred == "right" else "right", hands)
+            self.primary, other = (primary, secondary) if primary else (secondary, None)
+            self.waiting_for_window = bool(self.target_window and self.target_window not in foreground_title().casefold())
+            if not self._enabled or self.waiting_for_window or self.primary is None:
+                if self._buttons or self._output_position is not None:
+                    self.release_all()
+                return
+
+            if old_primary is not None and old_primary.id != self.primary.id:
+                self.release_all()
+            was_locked = self.gesture_engine.aim_locked
+            events = self.gesture_engine.process_frame(self.primary, other, now)
+            # Release a pan button before repositioning the cursor in the new mode.
+            for event in events:
+                if event.gesture_type in (GestureType.PAN_END, GestureType.DRAG_END, GestureType.MODE_CHANGE):
+                    self._dispatch(event, now)
+            if self.gesture_engine.mode == "cursor":
+                if self._output_position is None or not (was_locked or self.gesture_engine.aim_locked):
+                    if (point := self.mapper.map(self.primary.palm, now)) is not None:
+                        self.mouse.move_to(point)
+                        self._output_position = point
+            for event in events:
+                if event.gesture_type not in (GestureType.PAN_END, GestureType.DRAG_END, GestureType.MODE_CHANGE):
+                    self._dispatch(event, now)
 
     def get_status(self) -> dict:
-        """Return a snapshot of current controller status."""
-        return {
-            "is_connected": self._connected,
-            "is_tracking": self._tracking,
-            "enabled": self._enabled,
-            "current_mode": self.gesture_engine.get_current_mode(),
-            "screen": f"{self._screen_w}x{self._screen_h}",
-        }
+        with self._lock:
+            action = self.gesture_engine.action
+            if self._last_action and time.monotonic() < self._last_action_until:
+                action = self._last_action
+            return {
+                "enabled": self._enabled, "mode": self.gesture_engine.mode, "action": action,
+                "hands": self.hands, "primary": self.primary, "bounds": self.mapper.bounds,
+                "pointer": self._output_position, "waiting_for_window": self.waiting_for_window,
+            }
 
-    def get_hand_data_for_overlay(self) -> list:
-        """Return the most recent simplified hand data for overlay rendering.
+    def _press(self, button: str) -> None:
+        if button not in self._buttons:
+            self._buttons.add(button)
+            self.mouse.press(button)
 
-        Returns a list of dicts, one per hand::
+    def _release(self, button: str) -> None:
+        if button in self._buttons:
+            self.mouse.release(button)
+            self._buttons.remove(button)
 
-            {"palm": {"x": float, "y": float, "z": float},
-             "fingers": [{"joints": [{"x","y","z"}, ...]}, ...],
-             "type": "left" | "right",
-             "grab_strength": float,
-             "pinch_strength": float,
-             "confidence": float}
-        """
-        return self._last_hand_data
+    def _dispatch(self, event: GestureEvent, now: float) -> None:
+        kind, data = event.gesture_type, event.data
+        if kind == GestureType.LEFT_CLICK:
+            self._click_left(now)
+            self._show_action("Click")
+            self._status({"click": True})
+        elif kind == GestureType.RIGHT_CLICK:
+            self.mouse.click("right")
+            self._show_action("Right click")
+            self._status({"click": True})
+        elif kind == GestureType.DRAG_START:
+            self._press("left")
+            self._status({"drag_start": True})
+        elif kind == GestureType.DRAG_END:
+            self._release("left")
+            self._status({"drag_end": True})
+        elif kind in (GestureType.SCROLL, GestureType.ZOOM):
+            amount = self._wheel + data["amount"]
+            steps = math.trunc(amount)
+            self._wheel = amount - steps
+            if steps:
+                self.mouse.wheel(steps, zoom=kind == GestureType.ZOOM)
+        elif kind == GestureType.PAN_START:
+            self._press("middle")
+        elif kind == GestureType.PAN_MOVE:
+            dx, dy = (a + b for a, b in zip(self._pan, data["delta"]))
+            x, y = math.trunc(dx), math.trunc(dy)
+            self._pan = dx - x, dy - y
+            if x or y:
+                self.mouse.move(x, y)
+        elif kind == GestureType.PAN_END:
+            self._release("middle")
+        elif kind == GestureType.MODE_CHANGE:
+            self._wheel = 0.0
+            self._pan = (0.0, 0.0)
+            self._last_click = None
+            if data["mode"] != "cursor":
+                self.mapper.reset()
+            self._status({"mode_changed": data["mode"]})
+        elif kind == GestureType.EXIT_REQUEST:
+            self.set_enabled(False)
+            self._status({"exit_requested": True})
 
-    # ------------------------------------------------------------------
-    # Coordinate mapping
-    # ------------------------------------------------------------------
+    def _show_action(self, action: str) -> None:
+        self._last_action = action
+        self._last_action_until = time.monotonic() + 0.6
 
-    def _map_to_screen(self, palm_x: float, palm_y: float) -> Tuple[int, int]:
-        """Map Leap palm coordinates to screen pixel coordinates."""
-        x_min = self.config.get("interaction_box.x_min", -150)
-        x_max = self.config.get("interaction_box.x_max", 150)
-        y_min = self.config.get("interaction_box.y_min", 100)
-        y_max = self.config.get("interaction_box.y_max", 350)
-        
-        # Split X/Y sensitivity support with global fallback
-        global_sens = self.config.get("cursor.sensitivity", 1.5)
-        sensitivity_x = self.config.get("cursor.sensitivity_x", global_sens)
-        sensitivity_y = self.config.get("cursor.sensitivity_y", global_sens)
-
-        # Normalise to [0, 1]
-        norm_x = (palm_x - x_min) / (x_max - x_min) if x_max != x_min else 0.5
-        norm_y = (palm_y - y_min) / (y_max - y_min) if y_max != y_min else 0.5
-
-        norm_x = max(0.0, min(1.0, norm_x))
-        norm_y = max(0.0, min(1.0, norm_y))
-
-        # Apply sensitivity around centre
-        centre = 0.5
-        norm_x = centre + (norm_x - centre) * sensitivity_x
-        norm_y = centre + (norm_y - centre) * sensitivity_y
-
-        norm_x = max(0.0, min(1.0, norm_x))
-        norm_y = max(0.0, min(1.0, norm_y))
-
-        # To screen pixels (Y inverted: higher hand = higher on screen)
-        screen_x = int(norm_x * self._screen_w)
-        screen_y = int((1.0 - norm_y) * self._screen_h)
-
-        return screen_x, screen_y
-
-    def _smooth_position(self, sx: int, sy: int) -> Tuple[int, int]:
-        """Apply exponential smoothing to cursor position."""
-        smoothing = self.config.get("cursor.smoothing", 0.3)
-        alpha = 1.0 - smoothing
-
-        if self._smoothed_x is None:
-            self._smoothed_x = float(sx)
-            self._smoothed_y = float(sy)
-            return sx, sy
-
-        self._smoothed_x = alpha * sx + smoothing * self._smoothed_x
-        self._smoothed_y = alpha * sy + smoothing * self._smoothed_y
-
-        return int(self._smoothed_x), int(self._smoothed_y)
-
-    # ------------------------------------------------------------------
-    # Hand data extraction for overlay
-    # ------------------------------------------------------------------
-    _last_hand_data: list = []
-
-    def _extract_hand_data(self, hands) -> list:
-        """Convert raw leap hand objects into simplified dicts."""
-        result = []
-        for hand in hands:
-            fingers = []
-            for digit in hand.digits:
-                joints = []
-                for bone in digit.bones:
-                    joints.append(
-                        {"x": bone.prev_joint.x, "y": bone.prev_joint.y, "z": bone.prev_joint.z}
-                    )
-                # Add the tip (next_joint of the distal bone)
-                if digit.bones:
-                    last = digit.bones[-1]
-                    joints.append(
-                        {"x": last.next_joint.x, "y": last.next_joint.y, "z": last.next_joint.z}
-                    )
-                fingers.append({"joints": joints})
-
-            hand_type = "left" if hand.type == leap.HandType.Left else "right"
-            result.append(
-                {
-                    "palm": {
-                        "x": hand.palm.position.x,
-                        "y": hand.palm.position.y,
-                        "z": hand.palm.position.z,
-                    },
-                    "fingers": fingers,
-                    "type": hand_type,
-                    "grab_strength": hand.grab_strength,
-                    "pinch_strength": hand.pinch_strength,
-                    "confidence": getattr(hand, "confidence", 1.0),
-                }
-            )
-        return result
-
-    # ------------------------------------------------------------------
-    # Gesture -> mouse action execution
-    # ------------------------------------------------------------------
-
-    def _execute_gesture(self, event: GestureEvent) -> None:
-        """Translate a GestureEvent into a mouse action."""
-        from .gestures import GestureType
-
-        gt = event.gesture_type
-        data = event.data or {}
-        status = {}
-
-        if gt == GestureType.LEFT_CLICK:
-            self._mouse.click(Button.left, 1)
-            status["click"] = True
-            logger.debug("Click")
-
-        elif gt == GestureType.DOUBLE_CLICK:
-            self._mouse.click(Button.left, 2)
-            status["click"] = True
-            logger.debug("Double-click")
-
-        elif gt == GestureType.RIGHT_CLICK:
-            self._mouse.click(Button.right, 1)
-            status["click"] = True
-            logger.debug("Right-click")
-
-        elif gt == GestureType.DRAG_START:
-            if not self._left_pressed:
-                self._mouse.press(Button.left)
-                self._left_pressed = True
-                status["drag_start"] = True
-                logger.debug("Drag start")
-
-        elif gt == GestureType.DRAG_END:
-            if self._left_pressed:
-                self._mouse.release(Button.left)
-                self._left_pressed = False
-                status["drag_end"] = True
-                logger.debug("Drag end")
-
-        elif gt == GestureType.SCROLL:
-            amount = data.get("scroll_amount", 0)
-            if amount != 0:
-                self._mouse.scroll(0, amount)
-
-        elif gt == GestureType.ZOOM:
-            amount = data.get("zoom_delta", 0)
-            if amount != 0:
-                self._mouse.scroll(0, amount)
-
-        elif gt == GestureType.PAN_START:
-            if not self._middle_pressed:
-                self._mouse.press(Button.middle)
-                self._middle_pressed = True
-                logger.debug("Pan start")
-
-        elif gt == GestureType.PAN_MOVE:
-            dx = data.get("dx", 0)
-            dy = data.get("dy", 0)
-            if dx != 0 or dy != 0:
-                self._mouse.move(int(dx), int(dy))
-
-        elif gt == GestureType.PAN_END:
-            if self._middle_pressed:
-                self._mouse.release(Button.middle)
-                self._middle_pressed = False
-                logger.debug("Pan end")
-
-        elif gt == GestureType.MODE_CHANGE:
-            mode = data.get("mode", "unknown")
-            status["mode_changed"] = mode
-            logger.info("Mode -> %s", mode)
-
-        elif gt == GestureType.EXIT_REQUEST:
-            status["exit_requested"] = True
-            logger.info("Exit gesture detected")
-
-        if status and self._on_status_change:
-            try:
-                self._on_status_change(status)
-            except Exception:
-                pass
-
-    # ------------------------------------------------------------------
-    # Leap Listener callbacks
-    # ------------------------------------------------------------------
-
-    def on_tracking_event(self, event) -> None:
-        """Called by the Leap SDK for every tracking frame."""
-        if not self._enabled:
-            return
-
-        self._tracking = True
-
-        # Separate hands
-        left_hand = None
-        right_hand = None
-        for hand in event.hands:
-            if hand.type == leap.HandType.Left:
-                left_hand = hand
-            elif hand.type == leap.HandType.Right:
-                right_hand = hand
-
-        # Handle no hands
-        if not event.hands:
-            if self._left_pressed or self._middle_pressed:
-                self.release_all()
-            self._last_hand_data = []
-            if self._on_hand_update:
-                try:
-                    self._on_hand_update([])
-                except Exception:
-                    pass
-            return
-
-        # Extract hand data for overlay
-        hand_data = self._extract_hand_data(event.hands)
-        self._last_hand_data = hand_data
-        if self._on_hand_update:
-            try:
-                self._on_hand_update(hand_data)
-            except Exception:
-                pass
-
-        # Move cursor if in cursor mode (prefer right hand, fallback to left hand if it is the only hand)
-        mode = self.gesture_engine.get_current_mode()
-        active_cursor_hand = right_hand if right_hand is not None else left_hand
-        if active_cursor_hand is not None and mode == "cursor":
-            sx, sy = self._map_to_screen(
-                active_cursor_hand.palm.position.x, active_cursor_hand.palm.position.y
-            )
-            sx, sy = self._smooth_position(sx, sy)
-            self._mouse.position = (sx, sy)
-
-        # Run gesture detection
-        gestures = self.gesture_engine.process_frame(left_hand, right_hand)
-        for g in gestures:
-            self._execute_gesture(g)
-
-    def on_connection_event(self, event) -> None:
-        """Called when connected to the Leap service."""
-        self._connected = True
-        logger.info("Connected to Leap Motion service")
-        if self._on_status_change:
-            try:
-                self._on_status_change({"connected": True})
-            except Exception:
-                pass
-
-    def on_device_event(self, event) -> None:
-        """Called when a device is connected or disconnected."""
-        try:
-            serial = getattr(event, "device", None)
-            logger.info("Leap Motion device event: %s", serial)
-        except Exception:
-            logger.info("Leap Motion device event")
-
+    def _click_left(self, now: float) -> None:
+        point = self._output_position
+        if self._last_click and point:
+            elapsed, earlier = now - self._last_click[0], self._last_click[1]
+            window = self.config.get("gestures.double_click_window")
+            if isinstance(self.mouse, WindowsMouse):
+                window = min(window, ctypes.windll.user32.GetDoubleClickTime() / 1000)
+            if elapsed <= window and math.dist(earlier, point) <= 7:
+                self.mouse.move_to(earlier)
+                self._output_position = point = earlier
+        self.mouse.click("left")
+        self._last_click = (now, point) if point is not None else None

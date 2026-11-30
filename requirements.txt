@@ -1,12 +1,1 @@
-# Requirements for LeapController
-# Note: leapc-cffi and leap must be installed manually from
-# https://github.com/ultraleap/leapc-python-bindings
-# (requires compilation against your local LeapSDK)
-
-pynput>=1.7.0
-screeninfo>=0.8
-pystray>=0.19
-Pillow>=9.0
-pywinctl>=0.4
-numpy>=1.24
-cffi>=1.15
+.

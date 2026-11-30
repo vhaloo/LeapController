@@ -1,230 +1,232 @@
-"""
-Configuration management for LeapController.
+"""Version-compatible settings with validated, atomic writes."""
 
-Handles loading, saving, and accessing configuration values with JSON persistence.
-Supports dot-notation key paths, change listeners, and layered defaults.
-
-The config system works in two layers:
-  1. config/default.json — ships with the app, never modified at runtime
-  2. config/user.json   — user overrides, created on first save
-
-On load(), default.json is read first, then user.json is deep-merged on top.
-"""
+from __future__ import annotations
 
 import copy
 import json
 import logging
 import os
+import re
+import tempfile
+from pathlib import Path
 from typing import Any, Callable
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("LeapController.config")
+
+_CHOICES = {
+    "general.tracking_mode": ("desktop", "hmd", "screentop"),
+    "cursor.display": ("primary", "all"),
+    "cursor.preferred_hand": ("right", "left"),
+    "gestures.click_mode": ("pinch", "wall"),
+    "gestures.right_click_finger": ("middle", "left_hand", "off"),
+    "overlay.position": ("top_left", "top_right", "bottom_left", "bottom_right"),
+}
+_RANGES = {
+    "cursor.sensitivity_x": (0.25, 5), "cursor.sensitivity_y": (0.25, 5),
+    "cursor.smoothing": (0, 0.98), "cursor.dead_zone": (0, 60), "cursor.acceleration": (0.1, 4),
+    "gestures.pinch_engage": (0.05, 1), "gestures.pinch_release": (0, 0.95),
+    "gestures.pinch_smoothing": (0, 0.95), "gestures.grab_threshold": (0.05, 1),
+    "gestures.open_threshold": (0, 0.95), "gestures.drag_delay": (0.05, 2),
+    "gestures.double_click_window": (0, 2), "gestures.scroll_sensitivity": (0.005, 3),
+    "gestures.pan_sensitivity": (0.05, 50), "gestures.zoom_sensitivity": (0.005, 3),
+    "gestures.exit_hold_time": (0.75, 30), "gestures.exit_stillness_threshold": (2, 60),
+    "gestures.wall_z_threshold": (-500, 500), "gestures.wall_z_hysteresis": (1, 150),
+    "overlay.opacity": (0.1, 1), "overlay.size": (100, 480),
+}
 
 
-def _deep_merge(base: dict, overlay: dict) -> dict:
-    """Recursively merge *overlay* into a copy of *base*.
+def read_json(path: Path) -> dict:
+    def invalid_number(token: str):
+        raise ValueError(f"{token} is not a valid JSON number")
 
-    For every key in *overlay*:
-      - If both values are dicts, recurse.
-      - Otherwise the overlay value wins.
+    with path.open(encoding="utf-8-sig") as stream:
+        data = json.load(stream, parse_constant=invalid_number)
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
+    return data
 
-    Returns a new dict; neither input is mutated.
-    """
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False,
+    ) as stream:
+        temp_path = Path(stream.name)
+        try:
+            stream.write(payload)
+            stream.close()
+            os.replace(temp_path, path)
+        finally:
+            stream.close()
+            temp_path.unlink(missing_ok=True)
+
+
+def _merge(base: dict, updates: dict) -> dict:
     merged = copy.deepcopy(base)
-    for key, value in overlay.items():
-        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
-            merged[key] = _deep_merge(merged[key], value)
+    for key, value in updates.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _merge(merged[key], value)
         else:
             merged[key] = copy.deepcopy(value)
     return merged
 
 
+def _migrate(data: dict) -> dict:
+    data = copy.deepcopy(data)
+    for section, aliases in {
+        "gestures": {"pinch_activate": "pinch_engage", "exit_hold_seconds": "exit_hold_time"},
+        "overlay": {"color": "hand_color"},
+        "general": {"auto_start": "start_with_windows"},
+        "cursor": {"sensitivity": ("sensitivity_x", "sensitivity_y")},
+    }.items():
+        values = data.get(section)
+        if isinstance(values, dict):
+            for old, new in aliases.items():
+                if old in values:
+                    for key in (new,) if isinstance(new, str) else new:
+                        values.setdefault(key, values[old])
+    general, overlay = data.get("general"), data.get("overlay", {})
+    if isinstance(general, dict) and isinstance(overlay, dict) and "show_overlay" in general:
+        overlay.setdefault("enabled", general["show_overlay"])
+        data["overlay"] = overlay
+    return data
+
+
+def _validate(defaults: dict, data: dict, issues: list[str], prefix: str = "") -> dict:
+    result = copy.deepcopy(data)
+    for key, default in defaults.items():
+        path = f"{prefix}{key}"
+        if key not in result:
+            result[key] = default
+            continue
+        value = result[key]
+        if isinstance(default, dict):
+            if isinstance(value, dict):
+                result[key] = _validate(default, value, issues, f"{path}.")
+                continue
+            valid = False
+        elif type(default) is bool:
+            valid = type(value) is bool
+        elif isinstance(default, (int, float)):
+            limits = _RANGES.get(path, (-2000, 2000))
+            valid = type(value) in (int, float) and limits[0] <= value <= limits[1]
+        else:
+            valid = isinstance(value, str)
+            if valid and path in _CHOICES:
+                valid = value in _CHOICES[path]
+            elif valid and path.startswith("overlay.") and path.endswith("_color"):
+                valid = re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+        if not valid:
+            issues.append(path)
+            result[key] = default
+    return result
+
+
 class ConfigManager:
-    """Manages application configuration with JSON file persistence.
+    """Read settings snapshots and commit a complete valid update at once."""
 
-    Parameters
-    ----------
-    config_dir : str
-        Absolute path to the ``config/`` directory that contains
-        ``default.json`` and (optionally) ``user.json``.
-    """
+    def __init__(self, config_dir: str | Path):
+        self.config_dir = Path(config_dir).resolve()
+        self.user_path = self.config_dir / "user.json"
+        self._defaults = read_json(Path(__file__).with_name("default.json"))
+        self._config = copy.deepcopy(self._defaults)
+        self._listeners: list[Callable[[], None]] = []
+        self.warning = ""
+        self._backup_before_save = False
 
-    DEFAULT_FILENAME = "default.json"
-    USER_FILENAME = "user.json"
-
-    def __init__(self, config_dir: str) -> None:
-        self._config_dir = os.path.abspath(config_dir)
-        self._default_path = os.path.join(self._config_dir, self.DEFAULT_FILENAME)
-        self._user_path = os.path.join(self._config_dir, self.USER_FILENAME)
-        self._config: dict = {}
-        self._defaults: dict = {}
-        self._change_listeners: list[Callable] = []
-
-        logger.debug("ConfigManager initialised — config dir: %s", self._config_dir)
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    def normalise(self, data: dict) -> tuple[dict, list[str]]:
+        issues: list[str] = []
+        result = _validate(self._defaults, _migrate(data), issues)
+        gestures = result["gestures"]
+        for low, high in (("pinch_release", "pinch_engage"), ("open_threshold", "grab_threshold")):
+            if gestures[low] >= gestures[high]:
+                issues.append(f"gestures.{low} must be lower than {high}")
+                for key in (low, high):
+                    gestures[key] = self._defaults["gestures"][key]
+        box = result["interaction_box"]
+        for axis in ("x", "y", "z"):
+            low, high = f"{axis}_min", f"{axis}_max"
+            if box[high] - box[low] < 20:
+                issues.append(f"interaction_box requires at least 20 mm on the {axis.upper()} axis")
+                box[low], box[high] = self._defaults["interaction_box"][low], self._defaults["interaction_box"][high]
+        return result, issues
 
     def load(self) -> dict:
-        """Load configuration from disk.
-
-        Reads ``default.json`` first, then deep-merges ``user.json`` on top
-        (if it exists).  The merged result is stored internally and returned.
-
-        Returns
-        -------
-        dict
-            The fully-merged configuration dictionary.
-
-        Raises
-        ------
-        FileNotFoundError
-            If ``default.json`` does not exist.
-        json.JSONDecodeError
-            If either JSON file is malformed.
-        """
-        # --- defaults (required) ---
-        if not os.path.isfile(self._default_path):
-            raise FileNotFoundError(
-                f"Default config not found: {self._default_path}"
-            )
-
-        self._defaults = self._read_json(self._default_path)
-        logger.info("Loaded default config from %s", self._default_path)
-
-        # --- user overrides (optional) ---
-        user_overrides: dict = {}
-        if os.path.isfile(self._user_path):
+        if self.user_path.exists():
             try:
-                user_overrides = self._read_json(self._user_path)
-                logger.info("Loaded user config from %s", self._user_path)
-            except (json.JSONDecodeError, OSError) as exc:
-                logger.warning(
-                    "Failed to load user config (%s); using defaults only. Error: %s",
-                    self._user_path,
-                    exc,
-                )
-
-        self._config = _deep_merge(self._defaults, user_overrides)
-        return copy.deepcopy(self._config)
-
-    def save(self) -> None:
-        """Persist the current configuration to ``user.json``.
-
-        Creates the config directory if it doesn't exist.
-        """
-        os.makedirs(self._config_dir, exist_ok=True)
-        self._write_json(self._user_path, self._config)
-        logger.info("Saved user config to %s", self._user_path)
+                self._config, issues = self.normalise(read_json(self.user_path))
+                if issues:
+                    self.warning = f"Used defaults for invalid settings ({', '.join(issues)})."
+                    self._backup_before_save = True
+            except (OSError, ValueError) as exc:
+                self.warning = f"Could not read user.json. Using defaults. {exc}"
+                self._backup_before_save = True
+        if self.warning:
+            logger.warning("%s", self.warning)
+        return self.config
 
     def get(self, key_path: str, default: Any = None) -> Any:
-        """Retrieve a value using dot-notation.
-
-        Parameters
-        ----------
-        key_path : str
-            Dot-separated path, e.g. ``"cursor.sensitivity"`` resolves to
-            ``config["cursor"]["sensitivity"]``.
-        default : Any
-            Fallback value if the key path doesn't resolve.
-
-        Returns
-        -------
-        Any
-            The resolved value, or *default* if not found.
-        """
-        keys = key_path.split(".")
         node: Any = self._config
-        for key in keys:
-            if isinstance(node, dict) and key in node:
-                node = node[key]
-            else:
+        for key in key_path.split("."):
+            if not isinstance(node, dict) or key not in node:
                 return default
-        return node
-
-    def set(self, key_path: str, value: Any) -> None:
-        """Set a value using dot-notation, creating intermediate dicts as needed.
-
-        Parameters
-        ----------
-        key_path : str
-            Dot-separated path, e.g. ``"cursor.sensitivity"``.
-        value : Any
-            The value to store.
-        """
-        keys = key_path.split(".")
-        node = self._config
-        for key in keys[:-1]:
-            if key not in node or not isinstance(node[key], dict):
-                node[key] = {}
             node = node[key]
-        old_value = node.get(keys[-1])
-        node[keys[-1]] = value
-
-        if old_value != value:
-            logger.debug("Config changed: %s = %r (was %r)", key_path, value, old_value)
-            self.notify_change()
-
-    def reset_to_defaults(self) -> None:
-        """Replace the current config with a fresh copy of the defaults.
-
-        Also removes ``user.json`` from disk if it exists, and fires change
-        listeners.
-        """
-        self._config = copy.deepcopy(self._defaults)
-        if os.path.isfile(self._user_path):
-            try:
-                os.remove(self._user_path)
-                logger.info("Removed user config file: %s", self._user_path)
-            except OSError as exc:
-                logger.warning("Could not remove user config: %s", exc)
-        self.notify_change()
-        logger.info("Configuration reset to defaults")
-
-    def on_change(self, callback: Callable) -> None:
-        """Register a callable to be invoked whenever configuration changes.
-
-        Parameters
-        ----------
-        callback : Callable
-            A no-argument callable.  Exceptions raised inside the callback
-            are logged but do not propagate.
-        """
-        if callback not in self._change_listeners:
-            self._change_listeners.append(callback)
-            logger.debug("Registered config change listener: %r", callback)
-
-    def notify_change(self) -> None:
-        """Fire all registered change listeners."""
-        for cb in self._change_listeners:
-            try:
-                cb()
-            except Exception:
-                logger.exception("Error in config change listener %r", cb)
+        return copy.deepcopy(node) if isinstance(node, (dict, list)) else node
 
     @property
     def config(self) -> dict:
-        """Return a deep copy of the full configuration dictionary."""
         return copy.deepcopy(self._config)
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
+    def update(self, values: dict[str, Any], *, persist: bool = False) -> None:
+        changes: dict = {}
+        for path, value in values.items():
+            *parents, key = path.split(".")
+            node = changes
+            for parent in parents:
+                node = node.setdefault(parent, {})
+            node[key] = value
+        self.replace(_merge(self._config, changes), persist=persist)
 
-    @staticmethod
-    def _read_json(path: str) -> dict:
-        """Read and parse a JSON file, returning a dict."""
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            raise ValueError(f"Expected a JSON object in {path}, got {type(data).__name__}")
-        return data
+    def set(self, path: str, value: Any) -> None:
+        self.update({path: value})
 
-    @staticmethod
-    def _write_json(path: str, data: dict) -> None:
-        """Write *data* as pretty-printed JSON to *path*."""
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=4, sort_keys=False, ensure_ascii=False)
+    def replace(self, data: dict, *, persist: bool = True) -> None:
+        settings, issues = self.normalise(data)
+        if issues:
+            raise ValueError("Check " + "; ".join(issues))
+        if persist:
+            self._persist(settings)
+        self._config = settings
+        self.notify_change()
 
-    def __repr__(self) -> str:
-        return f"<ConfigManager config_dir={self._config_dir!r} keys={len(self._config)}>"
+    def reset_to_defaults(self) -> None:
+        self.replace(self._defaults)
+
+    def _persist(self, settings: dict) -> None:
+        if self._backup_before_save and self.user_path.is_file():
+            # Leave the original bytes available even if the JSON cannot be parsed.
+            from shutil import copyfile
+
+            with tempfile.NamedTemporaryFile(
+                dir=self.config_dir, prefix="user-recovered-", suffix=".json.bak", delete=False,
+            ) as backup:
+                backup_path = Path(backup.name)
+            copyfile(self.user_path, backup_path)
+            self._backup_before_save = False
+        write_json(self.user_path, settings)
+        self.warning = ""
+
+    def save(self) -> None:
+        self._persist(self._config)
+
+    def on_change(self, callback: Callable[[], None]) -> None:
+        if callback not in self._listeners:
+            self._listeners.append(callback)
+
+    def notify_change(self) -> None:
+        for callback in self._listeners:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Settings change listener failed")

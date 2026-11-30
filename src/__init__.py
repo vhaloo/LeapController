@@ -1,14 +1,5 @@
-"""
-LeapController - Gesture-Based Mouse Controller
-================================================
+"""LeapController, a touchless Windows mouse for Ultraleap cameras."""
 
-A full-featured application for controlling your desktop mouse using
-hand tracking from an Ultraleap Leap Motion Controller.
-
-Copyright (c) 2026 Vhaloo
-License: MIT
-"""
-
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 __author__ = "Vhaloo"
 __license__ = "MIT"

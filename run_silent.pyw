@@ -1,16 +1,23 @@
-"""Silent launcher for LeapController (no console window)."""
-import os
+"""Launch from the local virtual environment when started from Explorer."""
+
+import subprocess
 import sys
+from pathlib import Path
 
-os.environ.setdefault(
-    "LEAPSDK_INSTALL_LOCATION",
-    r"C:\Program Files (x86)\Steam\steamapps\common\Ultraleap Gemini\LeapSDK",
-)
 
-# Ensure the project root is on the path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+def launch() -> int:
+    if sys.platform == "win32" and not getattr(sys, "frozen", False):
+        script = Path(__file__).resolve()
+        environment = script.parent / ".venv"
+        pythonw = environment / "Scripts" / "pythonw.exe"
+        if pythonw.is_file() and Path(sys.prefix).resolve() != environment.resolve():
+            subprocess.Popen([str(pythonw), str(script), *sys.argv[1:]], creationflags=subprocess.CREATE_NO_WINDOW)
+            return 0
 
-from src.main import main
+    from src.main import main
+
+    return main()
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(launch())

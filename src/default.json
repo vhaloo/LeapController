@@ -1,20 +1,21 @@
 {
   "general": {
-    "enabled": true,
+    "enabled": false,
     "start_minimized": false,
     "tracking_mode": "desktop",
-    "show_overlay": true,
     "sound_feedback": true,
-    "show_notifications": true
+    "show_notifications": true,
+    "start_with_windows": false
   },
   "cursor": {
-    "sensitivity": 1.5,
     "sensitivity_x": 1.5,
     "sensitivity_y": 1.5,
-    "smoothing": 0.3,
-    "dead_zone": 3,
-    "acceleration": 1.0,
-    "confined_to_screen": true
+    "smoothing": 0.28,
+    "dead_zone": 2,
+    "acceleration": 1,
+    "confined_to_screen": true,
+    "display": "primary",
+    "preferred_hand": "right"
   },
   "gestures": {
     "click_mode": "pinch",
@@ -26,11 +27,15 @@
     "open_threshold": 0.4,
     "drag_delay": 0.15,
     "double_click_window": 0.4,
-    "scroll_sensitivity": 0.05,
-    "zoom_sensitivity": 0.02,
-    "exit_hold_time": 2.0,
-    "wall_z_threshold": -30.0,
-    "wall_z_hysteresis": 15.0
+    "scroll_sensitivity": 0.065,
+    "pan_sensitivity": 3,
+    "zoom_sensitivity": 0.032,
+    "exit_hold_time": 2,
+    "exit_stillness_threshold": 14,
+    "wall_z_threshold": -30,
+    "wall_z_hysteresis": 15,
+    "two_hands": true,
+    "exit_enabled": true
   },
   "interaction_box": {
     "x_min": -150,
@@ -42,12 +47,12 @@
   },
   "overlay": {
     "enabled": true,
-    "opacity": 0.7,
-    "hand_color": "#00ff88",
-    "joint_color": "#ffffff",
-    "bone_color": "#00cc66",
-    "background_color": "#1a1a2e",
-    "size": 220,
+    "opacity": 0.86,
+    "hand_color": "#5fe6c5",
+    "joint_color": "#ccebe3",
+    "bone_color": "#44767a",
+    "background_color": "#101b22",
+    "size": 222,
     "position": "bottom_right",
     "show_confidence": true,
     "show_gestures": true

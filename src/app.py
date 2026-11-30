@@ -1,457 +1,285 @@
-"""
-LeapController Application Orchestrator
-========================================
+"""Application lifecycle and communication between the worker and Tk."""
 
-Central application class that creates, connects, and manages all components:
-- LeapMouseController (hand tracking -> mouse input)
-- GestureEngine (gesture detection)
-- ConfigManager (persistent settings)
-- ProfileManager (named profiles)
-- HandOverlay (visual hand rendering)
-- TrayManager (system tray icon)
-- SettingsWindow (configuration GUI)
-- AudioFeedback (sound effects)
-
-This module is the heart of the application. It runs the Leap connection
-on a background thread and orchestrates GUI/overlay on the main thread.
-"""
+from __future__ import annotations
 
 import logging
-import os
-import sys
+import queue
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+
+from .audio import AudioFeedback
+from .camera import CameraPreview
+from .config_manager import ConfigManager
+from .controller import LeapMouseController, WindowsMouse
+from .gestures import GestureEngine
+from .profiles import ProfileManager
+from .session import TrackingStatus, watch_tracking
+from .utils import display_rects, set_startup, setup_logging
 
 logger = logging.getLogger("LeapController.app")
 
 
 class LeapControllerApp:
-    """Main application class that wires all components together."""
+    def __init__(self, config_dir: Path, args):
+        self.args = args
+        self.preview = args.preview
+        self.practicing = args.preview or args.practice
+        self.stop = threading.Event()
+        self._request_camera = threading.Event()
+        self.camera_frame: CameraPreview | None = None
+        self._actions = queue.SimpleQueue()
+        self._status = TrackingStatus()
+        self._window = None
+        self._overlay = None
+        self._tray = None
+        self._keys = None
+        self._tray_thread = None
+        self._worker = None
+        self._last_tray = None
+        self._hotkey_error = ""
+        self._display_check = 0.0
+        self._started = time.monotonic()
+        self._tray_fallback_shown = False
 
-    def __init__(self, project_root: str, start_minimized: bool = False):
-        """
-        Initialize the LeapController application.
-
-        Args:
-            project_root: Path to the LeapController project directory.
-            start_minimized: If True, start minimized to system tray.
-        """
-        self.project_root = Path(project_root)
-        self.config_dir = self.project_root / "config"
-        self.log_dir = self.project_root / "logs"
-        self.start_minimized = start_minimized
-
-        # Ensure directories exist
-        self.config_dir.mkdir(parents=True, exist_ok=True)
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-
-        # Component references (initialized in setup())
-        self.config_manager = None
-        self.profile_manager = None
-        self.gesture_engine = None
-        self.controller = None
-        self.overlay = None
-        self.tray_manager = None
-        self.settings_window = None
-        self.audio = None
-
-        # State
-        self._running = False
-        self._tracking_enabled = True
-        self._leap_connection = None
-        self._leap_thread = None
-        self._overlay_thread = None
-        self._tk_root = None
-
-        # Exit event
-        self._exit_event = threading.Event()
-
-    def setup(self):
-        """Initialize all components. Call before run()."""
-        from .config_manager import ConfigManager
-        from .profiles import ProfileManager
-        from .gestures import GestureEngine
-        from .controller import LeapMouseController
-        from .audio import AudioFeedback
-        from .utils import setup_logging, get_app_version
-
-        # Set up logging
-        setup_logging(str(self.log_dir))
-
-        logger.info(f"Initializing LeapController v{get_app_version()}")
-        logger.info("Project root: %s", self.project_root)
-
-        # Configuration
-        self.config_manager = ConfigManager(str(self.config_dir))
-        self.config_manager.load()
-        logger.info("Configuration loaded")
-
-        # Profiles
-        self.profile_manager = ProfileManager(str(self.config_dir))
-        logger.info(
-            "Profile manager ready (%d profiles)",
-            len(self.profile_manager.list_profiles()),
+        self.log_file = setup_logging(
+            config_dir.parent / "logs", logging.DEBUG if args.verbose else logging.INFO,
         )
-
-        # Audio feedback
-        sound_enabled = self.config_manager.get("general.sound_feedback", True)
-        self.audio = AudioFeedback(enabled=sound_enabled)
-
-        # Gesture engine
-        self.gesture_engine = GestureEngine(self.config_manager)
-        logger.info("Gesture engine initialized")
-
-        # Mouse controller
+        self.config = ConfigManager(config_dir)
+        self.config.load()
+        self.profiles = ProfileManager(config_dir)
+        self.audio = AudioFeedback(self.config.get("general.sound_feedback") and not args.no_sound and not self.preview)
+        self.show_overlay = self.config.get("overlay.enabled") and not args.no_overlay and not self.preview
         self.controller = LeapMouseController(
-            config=self.config_manager,
-            gesture_engine=self.gesture_engine,
-            on_hand_update=self._on_hand_update,
-            on_status_change=self._on_status_change,
+            self.config, GestureEngine(self.config), self._handle_gesture,
+            mouse=self._practice_mouse() if self.practicing else None,
+            target_window=args.window if not self.practicing else None,
         )
-        logger.info("Mouse controller initialized")
+        if self.practicing or args.paused:
+            self.controller.set_enabled(self.practicing and not args.paused)
+        self._start_with_windows = self.config.get("general.start_with_windows")
+        self._keybinds = self.config.get("keybinds")
+        self.config.on_change(self._settings_changed)
 
-        # Register config change listener
-        self.config_manager.on_change(self._on_config_change)
+    @staticmethod
+    def _practice_mouse():
+        from .preview import PreviewMouse
 
-        # Apply start_minimized from config if not overridden
-        if not self.start_minimized:
-            self.start_minimized = self.config_manager.get(
-                "general.start_minimized", False
-            )
+        return PreviewMouse()
 
-        logger.info("Setup complete")
-
-    def _setup_gui_components(self):
-        """Initialize GUI components (must be called from main/GUI thread)."""
+    def run(self) -> int:
         import tkinter as tk
 
-        # Create hidden root window for tkinter
-        self._tk_root = tk.Tk()
-        self._tk_root.withdraw()
-        self._tk_root.title("LeapController")
+        from .gui.settings import SettingsWindow
+        from .overlay import HandOverlay
+        from .tray import icon_image
 
-        # Overlay
+        root = tk.Tk()
+        root.withdraw()
+        self._root = root
+        # Tk retains only the image name. Keep the PhotoImage alive alongside the window.
+        from PIL import ImageTk
+
+        self._icon = ImageTk.PhotoImage(icon_image(True), master=root)
+        root.iconphoto(True, self._icon)
+        self._window = SettingsWindow(root, self)
+        root.report_callback_exception = self._ui_error
         try:
-            from .overlay import HandOverlay
+            self._overlay = HandOverlay(root, self.config)
+            if not (self.args.no_tray or self.preview):
+                from .tray import TrayManager
 
-            self.overlay = HandOverlay(self.config_manager, self._tk_root)
-            self.overlay.initialize()
-            logger.info("Hand overlay initialized")
-        except Exception as e:
-            logger.warning("Could not initialize overlay: %s", e)
-            self.overlay = None
-
-        # System tray
-        try:
-            from .tray import TrayManager
-
-            self.tray_manager = TrayManager(
-                callbacks={
-                    "toggle_enabled": self.toggle_tracking,
-                    "open_settings": self.open_settings,
-                    "toggle_overlay": self.toggle_overlay,
-                    "quit": self.quit,
-                }
-            )
-            logger.info("System tray initialized")
-        except Exception as e:
-            logger.warning("Could not initialize system tray: %s", e)
-            self.tray_manager = None
-
-    def run(self):
-        """
-        Start the application. This is the main entry point.
-        Blocks until the application exits.
-        """
-        self._running = True
-
-        # Print startup banner to console
-        self._print_banner()
-
-        # Start Leap connection on background thread
-        self._leap_thread = threading.Thread(
-            target=self._run_leap_connection, daemon=True, name="LeapConnection"
-        )
-        self._leap_thread.start()
-
-        # Run GUI on main thread (tkinter requires main thread)
-        try:
-            self._setup_gui_components()
-
-            # Open settings window if not starting minimized so the user gets immediate visual feedback
-            if not self.start_minimized:
-                self.open_settings()
-
-            # Start tray on background thread (must be after _setup_gui_components initializes it)
-            if self.tray_manager:
-                tray_thread = threading.Thread(
-                    target=self._run_tray, daemon=True, name="TrayManager"
-                )
-                tray_thread.start()
-
-            self._run_main_loop()
-        except KeyboardInterrupt:
-            logger.info("Keyboard interrupt received")
-        except Exception as e:
-            logger.error("Application error: %s", e, exc_info=True)
+                self._tray = TrayManager(self._actions.put)
+                self._tray_thread = threading.Thread(target=self._tray.run, name="Tray", daemon=True)
+                self._tray_thread.start()
+            if not self.preview:
+                self._start_hotkeys()
+            self._worker = threading.Thread(target=self._track, name="Tracking", daemon=True)
+            self._worker.start()
+            minimized = self.args.minimized or self.config.get("general.start_minimized")
+            if not minimized or self._tray is None:
+                self._window.show()
+            root.after(0, self._tick)
+            root.mainloop()
+            return 0
         finally:
-            self.shutdown()
+            self.stop.set()
+            self.controller.set_enabled(False)
+            if self._keys is not None:
+                self._keys.stop()
+            if self._tray is not None:
+                self._tray.stop()
+            if self._worker is not None:
+                self._worker.join(timeout=1.5)
+            self.audio.close()
+            root.destroy()
 
-    def _run_leap_connection(self):
-        """Run the Leap Motion connection loop (background thread)."""
-        try:
-            import leap
-        except ImportError:
-            logger.error(
-                "Could not import 'leap' module. "
-                "Make sure leapc-python-bindings are installed."
-            )
-            self._exit_event.set()
+    def _track(self) -> None:
+        if self.preview:
+            from .preview import demo_frame
+
+            self._status = TrackingStatus("preview", cameras=1, fps=60)
+            started = time.monotonic()
+            while not self.stop.wait(1 / 60):
+                now = time.monotonic()
+                self.controller.process_frame(demo_frame(now - started, self.config.get("cursor.preferred_hand")), now)
             return
 
-        try:
-            self._leap_connection = leap.Connection()
-            self._leap_connection.add_listener(self.controller)
-
-            logger.info("Opening Leap Motion connection...")
-            with self._leap_connection.open():
-                logger.info("Leap Motion connection opened")
-                # Block until exit
-                while not self._exit_event.is_set():
-                    self._exit_event.wait(timeout=0.5)
-
-        except Exception as e:
-            logger.error("Leap connection error: %s", e, exc_info=True)
-            print(f"\n[ERROR] Leap connection failed: {e}")
-            print("Make sure:")
-            print("  1. Ultraleap Tracking Service is running")
-            print("  2. Leap Motion Controller is connected")
-
-    def _run_tray(self):
-        """Run the system tray icon (background thread)."""
-        try:
-            self.tray_manager.run()
-        except Exception as e:
-            logger.warning("Tray error: %s", e)
-
-    def _run_main_loop(self):
-        """Run the tkinter main loop with periodic updates."""
-        if self._tk_root is None:
-            # No GUI - just wait for exit
-            self._exit_event.wait()
-            return
-
-        def check_exit():
-            if self._exit_event.is_set():
-                self._tk_root.quit()
-                return
-            self._tk_root.after(200, check_exit)
-
-        self._tk_root.after(200, check_exit)
-
-        try:
-            self._tk_root.mainloop()
-        except Exception:
-            pass
-
-    def _on_hand_update(self, hands_data: list):
-        """Callback when hand tracking data is updated."""
-        if self.overlay and self.overlay.is_visible():
+        while not self.stop.is_set():
             try:
-                self.overlay.update_hands(hands_data)
-            except Exception:
-                pass  # Don't crash on overlay update errors
-
-    def _on_status_change(self, status: dict):
-        """Callback when controller status changes."""
-        if "mode_changed" in status:
-            mode = status.get("mode_changed", "")
-            if self.audio:
-                self.audio.play_mode_change()
-            logger.info("Mode changed to: %s", mode)
-
-        if status.get("exit_requested"):
-            logger.info("Exit gesture detected")
-            self.quit()
-
-        if status.get("connected"):
-            logger.info("Leap Motion device connected")
-            if self.audio:
-                self.audio.play_enable()
-
-        if status.get("click"):
-            if self.audio:
-                self.audio.play_click()
-
-        if status.get("drag_start"):
-            if self.audio:
-                self.audio.play_drag_start()
-
-        if status.get("drag_end"):
-            if self.audio:
-                self.audio.play_drag_end()
-
-    def _on_config_change(self):
-        """Callback when configuration changes."""
-        logger.info("Configuration changed, updating components")
-
-        # Update audio
-        if self.audio:
-            self.audio.set_enabled(
-                self.config_manager.get("general.sound_feedback", True)
-            )
-
-        # Update gesture engine
-        if self.gesture_engine:
-            self.gesture_engine.reload_config()
-
-        # Update overlay
-        if self.overlay:
-            show = self.config_manager.get("overlay.enabled", True)
-            if show and not self.overlay.is_visible():
-                self.overlay.show()
-            elif not show and self.overlay.is_visible():
-                self.overlay.hide()
-
-    def toggle_tracking(self):
-        """Toggle hand tracking on/off."""
-        if self.controller:
-            enabled = not self.controller.is_enabled()
-            self.controller.set_enabled(enabled)
-            self._tracking_enabled = enabled
-
-            if self.tray_manager:
-                self.tray_manager.update_icon(enabled)
-
-            if self.audio:
-                if enabled:
-                    self.audio.play_enable()
-                else:
-                    self.audio.play_disable()
-
-            status = "enabled" if enabled else "disabled"
-            logger.info("Tracking %s", status)
-            print(f"  [Tracking {status}]")
-
-    def toggle_overlay(self):
-        """Toggle the hand visualization overlay."""
-        if self.overlay:
-            self.overlay.toggle()
-            visible = self.overlay.is_visible()
-            self.config_manager.set("overlay.enabled", visible)
-            logger.info("Overlay %s", "shown" if visible else "hidden")
-
-    def open_settings(self):
-        """Open the settings window."""
-        try:
-            if self._tk_root is None:
-                return
-
-            from .gui.settings import SettingsWindow
-
-            if self.settings_window is None:
-                self.settings_window = SettingsWindow(
-                    parent_root=self._tk_root,
-                    config_manager=self.config_manager,
-                    profile_manager=self.profile_manager,
-                    on_save_callback=self._on_settings_saved,
+                watch_tracking(
+                    self.stop, self._update_status, self.controller.process_frame,
+                    self.controller.clear_frame, lambda: self.config.get("general.tracking_mode"),
+                    wants_camera=self._request_camera.is_set, on_camera=self._update_camera,
                 )
+            except Exception as exc:
+                logger.exception("Tracking worker recovered from a frame error")
+                self.controller.clear_frame()
+                self._status = TrackingStatus("runtime_error", detail=str(exc))
+                self.stop.wait(1)
 
-            # Schedule on main thread
-            self._tk_root.after(0, self.settings_window.show)
-        except Exception as e:
-            logger.error("Could not open settings: %s", e)
+    def _update_camera(self, frame: CameraPreview | None) -> None:
+        if frame is not None and self.camera_frame is None:
+            logger.info("Infrared preview streaming at %dx%d", frame.image.width, frame.image.height)
+        self.camera_frame = frame
 
-    def _on_settings_saved(self):
-        """Called when settings are saved from the GUI."""
-        self.config_manager.save()
-        self.config_manager.notify_change()
-        logger.info("Settings saved")
+    def _update_status(self, status: TrackingStatus) -> None:
+        self._status = status
 
-    def quit(self):
-        """Gracefully shut down the application."""
-        logger.info("Quit requested")
-        self._exit_event.set()
+    def _handle_gesture(self, event: dict) -> None:
+        if event.get("exit_requested"):
+            if self.practicing:
+                self._actions.put("practice-exit")
+            else:
+                self.stop.set()
+        for key, play in (
+            ("click", self.audio.play_click), ("drag_start", self.audio.play_drag_start),
+            ("drag_end", self.audio.play_drag_end), ("mode_changed", self.audio.play_mode_change),
+        ):
+            if event.get(key):
+                play()
 
-    def shutdown(self):
-        """Clean up all resources."""
-        logger.info("Shutting down...")
-        self._running = False
-        self._exit_event.set()
+    @staticmethod
+    def _hotkey_spec(value: str) -> str:
+        aliases = {"control": "ctrl", "esc": "esc", "win": "cmd"}
+        return "+".join(
+            part if len(part) == 1 or part.startswith("<") else f"<{aliases.get(part, part)}>"
+            for term in value.casefold().split("+") if (part := term.strip())
+        )
 
-        # Release mouse buttons
-        if self.controller:
+    def _start_hotkeys(self) -> None:
+        from pynput.keyboard import GlobalHotKeys
+
+        if self._keys is not None:
+            self._keys.stop()
+            self._keys = None
+        bindings = {}
+        try:
+            for key, action in (("toggle_tracking", "tracking"), ("toggle_overlay", "overlay")):
+                if value := self._keybinds.get(key):
+                    spec = self._hotkey_spec(value)
+                    if spec in bindings:
+                        raise ValueError("Choose different shortcuts for tracking and overlay.")
+                    bindings[spec] = lambda action=action: self._actions.put(action)
+            if bindings:
+                self._keys = GlobalHotKeys(bindings)
+                self._keys.start()
+            self._hotkey_error = ""
+        except (ValueError, OSError) as exc:
+            self._hotkey_error = f"Global shortcuts unavailable. {exc}"
+            logger.warning("%s", self._hotkey_error)
+
+    def _settings_changed(self) -> None:
+        self.controller.refresh_displays()
+        self.audio.set_enabled(self.config.get("general.sound_feedback") and not self.args.no_sound and not self.preview)
+        self.show_overlay = self.config.get("overlay.enabled") and not self.args.no_overlay and not self.preview
+        if self._overlay:
+            self._overlay.configure()
+        keys = self.config.get("keybinds")
+        if keys != self._keybinds and not self.preview:
+            self._keybinds = keys
+            self._start_hotkeys()
+        startup = self.config.get("general.start_with_windows")
+        if startup != self._start_with_windows and not self.preview:
             try:
-                self.controller.release_all()
-            except Exception:
-                pass
+                set_startup(startup, self.config.config_dir, self.args.window)
+                self._start_with_windows = startup
+            except OSError as exc:
+                logger.exception("Could not update Windows sign-in")
+                if self._window is not None:
+                    self._window.show_error(f"Windows sign-in registration failed. {exc}")
 
-        # Stop tray
-        if self.tray_manager:
+    def toggle_tracking(self) -> None:
+        if self._window.calibrating:
+            return
+        enabled = not self.controller.is_enabled()
+        self.controller.set_enabled(enabled)
+        (self.audio.play_enable if enabled else self.audio.play_disable)()
+        if self._tray and self.config.get("general.show_notifications") and not self._window.visible:
+            self._tray.notify("Tracking resumed" if enabled else "Tracking paused")
+
+    def toggle_overlay(self) -> None:
+        self.show_overlay = not self.show_overlay
+
+    def toggle_practice(self) -> None:
+        if self.preview or self._window.calibrating:
+            return
+        if self.practicing:
+            self.controller.switch_mouse(WindowsMouse(), self.args.window)
+            self.practicing = False
+        else:
+            self.controller.switch_mouse(self._practice_mouse())
+            self.practicing = True
+            self.controller.set_enabled(True)
+
+    def close_window(self) -> None:
+        if self._tray and self._tray.ready:
+            self._root.withdraw()
+        else:
+            self.stop.set()
+
+    def _ui_error(self, kind, value, trace) -> None:
+        self.controller.set_enabled(False)
+        logger.error("UI callback failed", exc_info=(kind, value, trace))
+        self._window.show_error("Tracking paused after an interface error. See Help → Open log.")
+
+    def _tick(self) -> None:
+        if not self.stop.is_set():
+            self._root.after(33, self._tick)
+        if self.stop.is_set():
+            self._root.quit()
+            return
+        callbacks = {
+            "open": self._window.show, "tracking": self.toggle_tracking, "overlay": self.toggle_overlay,
+            "quit": self.stop.set, "practice-exit": lambda: self._window.show_error("Quit gesture recognized in practice."),
+        }
+        while not self._actions.empty():
+            action = self._actions.get()
             try:
-                self.tray_manager.stop()
+                callbacks[action]()
             except Exception:
-                pass
-
-        # Stop overlay
-        if self.overlay:
+                logger.exception("Could not handle the %s action", action)
+        now = time.monotonic()
+        if now >= self._display_check:
+            self._display_check = now + 3
+            if display_rects() != self.controller.mapper.displays:
+                self.controller.refresh_displays()
+                self._overlay.configure()
+        status = self.controller.get_status()
+        tray_status = (status["enabled"], self.show_overlay, self._status.label if status["enabled"] else "Paused")
+        if self._tray and self._tray.ready and tray_status != self._last_tray:
             try:
-                self.overlay.stop()
+                self._tray.update(*tray_status)
+                self._last_tray = tray_status
             except Exception:
-                pass
-
-        # Destroy tk root
-        if self._tk_root:
-            try:
-                self._tk_root.quit()
-                self._tk_root.destroy()
-            except Exception:
-                pass
-
-        # Save config
-        if self.config_manager:
-            try:
-                self.config_manager.save()
-            except Exception:
-                pass
-
-        logger.info("Shutdown complete")
-        print("\n[LeapController shut down]")
-
-    def _print_banner(self):
-        """Print startup banner to console."""
-        from .utils import get_app_version
-        print()
-        print("=" * 62)
-        print(f"  LeapController v{get_app_version()}")
-        print("  Gesture-Based Mouse Controller for Leap Motion")
-        print("=" * 62)
-        print()
-        print(f"  Config:  {self.config_dir}")
-        print(f"  Logs:    {self.log_dir}")
-        print()
-        print("-" * 62)
-        print("  CONTROLS:")
-        print("-" * 62)
-        print("  RIGHT HAND ONLY:")
-        print("    Move hand            -> Move cursor")
-        print("    Quick pinch          -> Click")
-        print("    Double-pinch         -> Double-click")
-        print("    Pinch and hold       -> Drag")
-        print()
-        print("  TWO HANDS:")
-        print("    Left fist + R open   -> Scroll (move right hand)")
-        print("    Both hands open      -> Pan (move both hands)")
-        print("    Both fists           -> Zoom (spread / contract)")
-        print("    Both fists (hold)    -> EXIT PROGRAM")
-        print()
-        print("  HOTKEYS:")
-        print("    Ctrl+Alt+L           -> Toggle tracking on/off")
-        print("    Ctrl+Alt+O           -> Toggle overlay")
-        print("-" * 62)
-        print()
-        print("  Waiting for Leap Motion device...")
-        print("  (Right-click tray icon for menu)")
-        print()
+                logger.exception("Could not update tray icon")
+        if (self._tray and not self._tray.ready and not self._tray_fallback_shown
+                and now - self._started > 2 and not self._window.visible):
+            self._tray_fallback_shown = True
+            self._window.show()
+        if self._window.wants_camera:
+            self._request_camera.set()
+        else:
+            self._request_camera.clear()
+        self._window.render(self._status, status, self._hotkey_error)
+        self._overlay.render(self.show_overlay, status["hands"], status["action"] if status["enabled"] else "Paused")

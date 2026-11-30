@@ -1,169 +1,96 @@
-"""
-LeapController Entry Point
-===========================
+"""Launch LeapController or check the camera from a terminal."""
 
-This is the main entry point for the LeapController application.
-Run with: python -m src.main
-
-Command-line arguments:
-    --minimized       Start minimized to system tray
-    --no-tray         Run without system tray (console only)
-    --no-overlay      Start with overlay disabled
-    --no-sound        Disable audio feedback
-    --config DIR      Custom config directory path
-    --verbose         Enable verbose/debug logging
-    --all-windows     Track in all windows (no window filter)
-    --window NAME     Only track when specified window is focused
-"""
+from __future__ import annotations
 
 import argparse
+import ctypes
 import logging
-import os
+import struct
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import __version__
 
 
-def get_project_root() -> Path:
-    """Determine the project root directory."""
-    # If running as python -m src.main, the CWD should be the project root
-    # Otherwise, try to find it relative to this file
-    this_file = Path(__file__).resolve()
-    src_dir = this_file.parent
-    project_root = src_dir.parent
-    return project_root
-
-
-def ensure_sdk_env():
-    """Ensure LEAPSDK_INSTALL_LOCATION is set."""
-    if "LEAPSDK_INSTALL_LOCATION" not in os.environ:
-        # Try common locations
-        from .utils import find_leap_sdk
-
-        sdk_path = find_leap_sdk()
-        if sdk_path:
-            os.environ["LEAPSDK_INSTALL_LOCATION"] = sdk_path
-            print(f"  SDK found: {sdk_path}")
-        else:
-            print(
-                "  [WARNING] LEAPSDK_INSTALL_LOCATION not set and SDK not found."
-            )
-            print(
-                "  Set it manually or install Ultraleap Gemini via Steam."
-            )
-
-
-def parse_args():
-    """Parse command-line arguments."""
+def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(
-        prog="LeapController",
-        description="Gesture-based mouse controller for Ultraleap Leap Motion",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python -m src.main                    # Normal startup
-  python -m src.main --minimized        # Start in system tray
-  python -m src.main --no-overlay       # No hand visualization
-  python -m src.main --verbose          # Debug logging
-  python -m src.main --window "MeshLab" # Only active in MeshLab
-        """,
+        prog="leapcontroller", description="Touchless mouse control for Windows with Ultraleap.",
     )
-
-    parser.add_argument(
-        "--minimized",
-        action="store_true",
-        help="Start minimized to system tray",
-    )
-    parser.add_argument(
-        "--no-tray",
-        action="store_true",
-        help="Run without system tray (console mode)",
-    )
-    parser.add_argument(
-        "--no-overlay",
-        action="store_true",
-        help="Start with overlay disabled",
-    )
-    parser.add_argument(
-        "--no-sound",
-        action="store_true",
-        help="Disable audio feedback",
-    )
-    parser.add_argument(
-        "--config",
-        type=str,
-        default=None,
-        help="Custom config directory path",
-    )
-    parser.add_argument(
-        "--verbose", "-v",
-        action="store_true",
-        help="Enable verbose/debug logging",
-    )
-    parser.add_argument(
-        "--all-windows", "-a",
-        action="store_true",
-        help="Track in all windows (skip window filter)",
-    )
-    parser.add_argument(
-        "--window", "-w",
-        type=str,
-        default=None,
-        help="Only track when this window is focused",
-    )
-
-    return parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", "--practice", dest="practice", action="store_true",
+                      help="See live infrared video and try gestures with a virtual pointer.")
+    mode.add_argument("--demo", dest="preview", action="store_true", help="Try simulated hands without a camera.")
+    mode.add_argument("--doctor", action="store_true", help="Check the LeapC runtime, service and camera.")
+    windows = parser.add_mutually_exclusive_group()
+    windows.add_argument("--window", "-w", help="Send input only when the foreground title contains this text.")
+    windows.add_argument("--all-windows", "-a", action="store_true", help="Allow input in all foreground windows (default).")
+    parser.add_argument("--minimized", action="store_true", help="Start in the notification area.")
+    parser.add_argument("--paused", action="store_true", help="Start with pointer input paused.")
+    parser.add_argument("--no-tray", action="store_true", help="Run with a window and no notification area icon.")
+    parser.add_argument("--no-overlay", action="store_true", help="Start without the floating hand overlay.")
+    parser.add_argument("--no-sound", action="store_true", help="Mute gesture sounds.")
+    parser.add_argument("--config", metavar="DIR", help="Use a custom folder for settings and profiles.")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Include debug information in logs.")
+    parser.add_argument("--version", action="store_true", help="Show the application version.")
+    return parser.parse_args(argv)
 
 
-def main():
-    """Application entry point."""
-    args = parse_args()
+def _report(message: str, *, error: bool = False) -> None:
+    stream = sys.stderr if error else sys.stdout
+    if stream is not None:
+        print(message, file=stream)
+    elif sys.platform == "win32":
+        ctypes.windll.user32.MessageBoxW(None, message, "LeapController", 0x10 if error else 0x40)
 
-    # Determine project root
-    project_root = get_project_root()
 
-    # Set up basic console logging
-    log_level = logging.DEBUG if args.verbose else logging.INFO
-    logging.basicConfig(
-        level=log_level,
-        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.version:
+        _report(f"LeapController {__version__}")
+        return 0
+    if sys.platform != "win32" or struct.calcsize("P") != 8:
+        _report("LeapController requires 64-bit Windows and 64-bit Python.", error=True)
+        return 1
 
-    logger = logging.getLogger("LeapController")
-    logger.info("Starting LeapController from %s", project_root)
+    from .utils import config_location, enable_dpi_awareness, single_instance
 
-    # Ensure SDK is available
-    ensure_sdk_env()
+    if args.doctor:
+        from .session import diagnose
 
-    # Apply CLI overrides before creating app
-    from .app import LeapControllerApp
+        status = diagnose()
+        text = (
+            f"LeapController {__version__}\n{status.label}\n"
+            f"Runtime: {status.runtime or 'Missing'}\n"
+            f"Cameras: {status.cameras}\n"
+            f"Tracking rate: {status.fps:.0f} Hz\n"
+            f"Settings: {config_location(args.config)}\n\n{status.hint}"
+        )
+        _report(text)
+        return 0 if status.state == "ready" else 1
 
-    app = LeapControllerApp(
-        project_root=str(project_root),
-        start_minimized=args.minimized,
-    )
-
-    # Initialize components
     try:
-        app.setup()
-    except Exception as e:
-        logger.error("Failed to initialize: %s", e, exc_info=True)
-        print(f"\n[FATAL] Could not initialize LeapController: {e}")
-        sys.exit(1)
+        from .app import LeapControllerApp
 
-    # Apply CLI overrides
-    if args.no_sound and app.audio:
-        app.audio.set_enabled(False)
-
-    if args.no_overlay and app.config_manager:
-        app.config_manager.set("overlay.enabled", False)
-
-    if args.window and app.controller:
-        app.controller.set_target_window(args.window)
-
-    # Run the application (blocks until exit)
-    app.run()
+        enable_dpi_awareness()
+        if args.preview:
+            with TemporaryDirectory(prefix="LeapController-preview-") as directory:
+                try:
+                    return LeapControllerApp(Path(directory) / "config", args).run()
+                finally:
+                    logging.shutdown()
+        with single_instance() as available:
+            if not available:
+                _report("LeapController is already running. Open it from the notification area.", error=True)
+                return 1
+            return LeapControllerApp(config_location(args.config), args).run()
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        logging.getLogger("LeapController").exception("Startup failed")
+        _report(f"LeapController could not start.\n\n{exc}", error=True)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,257 +1,209 @@
-"""
-Utility functions for LeapController.
-
-Provides helpers for SDK discovery, screen dimensions, logging setup,
-service detection, Windows startup registration, and version info.
-"""
+"""Windows runtime discovery, display coordinates, and application paths."""
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
+import re
 import subprocess
 import sys
-import winreg
+from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple
 
-logger = logging.getLogger(__name__)
+from . import __version__
 
-__version__ = "0.0.2"
-
-
-# ------------------------------------------------------------------
-# LeapSDK discovery
-# ------------------------------------------------------------------
-
-_COMMON_SDK_PATHS = [
-    # Steam Ultraleap Gemini (most likely for Gen-1 users)
-    r"C:\Program Files (x86)\Steam\steamapps\common\Ultraleap Gemini\LeapSDK",
-    r"C:\Program Files\Steam\steamapps\common\Ultraleap Gemini\LeapSDK",
-    # Standard Ultraleap install
-    r"C:\Program Files\Ultraleap\LeapSDK",
-    r"C:\Program Files (x86)\Ultraleap\LeapSDK",
-    # Legacy Leap Motion
-    r"C:\Program Files\Leap Motion\LeapSDK",
-    r"C:\Program Files (x86)\Leap Motion\LeapSDK",
-    # Ultraleap Gemini Hand Tracking (standalone installer)
-    r"C:\Program Files\Ultraleap\Gemini\LeapSDK",
-]
+logger = logging.getLogger("LeapController.system")
 
 
-def find_leap_sdk() -> Optional[str]:
-    """Search common locations for the Ultraleap LeapSDK.
+class Rect(NamedTuple):
+    x: int
+    y: int
+    width: int
+    height: int
 
-    Returns the first valid path found, or ``None``.
-    Checks the ``LEAPSDK_INSTALL_LOCATION`` environment variable first.
-    """
-    # 1. Environment variable
-    env_path = os.environ.get("LEAPSDK_INSTALL_LOCATION")
-    if env_path and os.path.isdir(env_path):
-        logger.debug("SDK from env: %s", env_path)
-        return env_path
+    def clamp(self, x: float, y: float) -> tuple[int, int]:
+        return (min(self.x + self.width - 1, max(self.x, round(x))),
+                min(self.y + self.height - 1, max(self.y, round(y))))
 
-    # 2. Common install paths
-    for p in _COMMON_SDK_PATHS:
-        if os.path.isdir(p):
-            logger.debug("SDK found: %s", p)
-            return p
 
-    # 3. Check Windows registry
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Ultraleap\LeapSDK",
-        ) as key:
-            val, _ = winreg.QueryValueEx(key, "InstallDir")
-            if val and os.path.isdir(val):
-                logger.debug("SDK from registry: %s", val)
-                return val
-    except OSError:
-        pass
+def app_home() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
 
-    logger.warning("LeapSDK not found in any standard location")
+
+def config_location(explicit: str | None = None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    legacy = app_home() / "config"
+    if (legacy / "user.json").is_file() or (legacy / "profiles").is_dir():
+        return legacy
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "LeapController" / "config"
+
+
+def _runtime_locations():
+    if override := os.environ.get("LEAPSDK_INSTALL_LOCATION"):
+        yield Path(override.strip('"')).expanduser()
+    if sys.platform == "win32":
+        import winreg
+
+        for service in ("UltraleapTracking", "LeapService"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{service}") as key:
+                    image, _ = winreg.QueryValueEx(key, "ImagePath")
+                match = re.match(r'^\s*"?(.*?\.exe)(?:"|\s|$)', os.path.expandvars(image), re.I)
+                if match:
+                    executable = Path(match[1])
+                    yield executable.parent.parent.parent / "LeapSDK"
+                    yield executable.parent.parent / "LeapSDK"
+                    yield executable.parent
+            except OSError:
+                continue
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Ultraleap\LeapSDK") as key:
+                install, _ = winreg.QueryValueEx(key, "InstallDir")
+            yield Path(install)
+        except OSError:
+            pass
+
+    for location in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        if parent := os.environ.get(location):
+            root = Path(parent)
+            yield root / "Ultraleap" / "LeapSDK"
+            yield root / "Ultraleap" / "Gemini" / "LeapSDK"
+            yield root / "Ultraleap" / "Hyperion" / "LeapSDK"
+            yield root / "Steam" / "steamapps" / "common" / "Ultraleap Gemini" / "LeapSDK"
+
+
+def find_leap_runtime() -> Path | None:
+    """Find an absolute path to the explicit or installed LeapC library."""
+    for root in dict.fromkeys(_runtime_locations()):
+        candidates = (root,) if root.name.lower() == "leapc.dll" else (
+            root / "lib" / "x64" / "LeapC.dll", root / "bin" / "LeapC.dll", root / "LeapC.dll",
+        )
+        for candidate in candidates:
+            if candidate.is_absolute() and candidate.is_file():
+                return candidate.resolve()
     return None
 
 
-# ------------------------------------------------------------------
-# Screen dimensions
-# ------------------------------------------------------------------
+def find_leap_sdk() -> str | None:
+    runtime = find_leap_runtime()
+    if runtime is None:
+        return None
+    return str(runtime.parents[2] if runtime.parent.name == "x64" else runtime.parent)
 
-def get_screen_dimensions() -> tuple[int, int]:
-    """Return (width, height) of the primary monitor.
 
-    Falls back to 1920x1080 if screeninfo is not available.
-    """
+def enable_dpi_awareness() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()
+
+
+def display_rects() -> list[Rect]:
     try:
         from screeninfo import get_monitors
 
-        monitors = get_monitors()
+        monitors = sorted(get_monitors(), key=lambda monitor: not monitor.is_primary)
         if monitors:
-            m = monitors[0]
-            return m.width, m.height
-    except ImportError:
-        logger.debug("screeninfo not installed, using default resolution")
-    except Exception as exc:
-        logger.debug("Could not detect screen: %s", exc)
-
-    return 1920, 1080
-
-
-# ------------------------------------------------------------------
-# Logging
-# ------------------------------------------------------------------
-
-def setup_logging(
-    log_dir: str,
-    level: int = logging.INFO,
-    max_bytes: int = 5 * 1024 * 1024,
-    backup_count: int = 3,
-) -> logging.Logger:
-    """Configure the root ``LeapController`` logger.
-
-    Creates a rotating file handler in *log_dir* and attaches a
-    concise console handler.
-
-    Parameters
-    ----------
-    log_dir : str
-        Directory where ``leapcontroller.log`` will be written.
-    level : int
-        Logging level (default ``INFO``).
-    max_bytes : int
-        Max log file size before rotation (default 5 MB).
-    backup_count : int
-        Number of rotated log files to keep.
-
-    Returns
-    -------
-    logging.Logger
-        The configured ``LeapController`` logger.
-    """
-    log_path = Path(log_dir)
-    log_path.mkdir(parents=True, exist_ok=True)
-
-    root_logger = logging.getLogger("LeapController")
-    root_logger.setLevel(level)
-
-    # File handler (rotating)
-    fh = RotatingFileHandler(
-        log_path / "leapcontroller.log",
-        maxBytes=max_bytes,
-        backupCount=backup_count,
-        encoding="utf-8",
-    )
-    fh.setLevel(level)
-    fh.setFormatter(
-        logging.Formatter(
-            "%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-    )
-    root_logger.addHandler(fh)
-
-    return root_logger
-
-
-# ------------------------------------------------------------------
-# Service detection
-# ------------------------------------------------------------------
-
-def is_leap_service_running() -> bool:
-    """Check whether the Ultraleap Tracking Service is running on Windows."""
-    try:
-        result = subprocess.run(
-            ["sc", "query", "LeapSvc"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return "RUNNING" in result.stdout
+            return [Rect(m.x, m.y, m.width, m.height) for m in monitors]
     except Exception:
-        pass
+        logger.debug("Could not enumerate displays", exc_info=True)
+    if sys.platform == "win32":
+        metrics = ctypes.windll.user32.GetSystemMetrics
+        return [Rect(0, 0, max(1, metrics(0)), max(1, metrics(1)))]
+    return [Rect(0, 0, 1920, 1080)]
 
-    # Fallback: look for the process
+
+def get_screen_dimensions() -> tuple[int, int]:
+    primary = display_rects()[0]
+    return primary.width, primary.height
+
+
+def combined_rect(rects: list[Rect]) -> Rect:
+    x, y = min(r.x for r in rects), min(r.y for r in rects)
+    return Rect(x, y, max(r.x + r.width for r in rects) - x, max(r.y + r.height for r in rects) - y)
+
+
+def foreground_title() -> str:
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    hwnd = user32.GetForegroundWindow()
+    title = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, title, len(title))
+    return title.value
+
+
+def setup_logging(log_dir: Path, level: int = logging.INFO) -> Path:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "leapcontroller.log"
+    app_logger = logging.getLogger("LeapController")
+    app_logger.setLevel(level)
+    app_logger.propagate = False
+    for handler in list(app_logger.handlers):
+        app_logger.removeHandler(handler)
+        handler.close()
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    file_handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    app_logger.addHandler(file_handler)
+    if sys.stderr is not None:
+        console = logging.StreamHandler()
+        console.setFormatter(formatter)
+        app_logger.addHandler(console)
+    return log_path
+
+
+@contextmanager
+def single_instance():
+    """Prevent two controllers from driving the pointer in the same session."""
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.CreateMutexW(None, False, r"Local\LeapController.Input")
+    exists = ctypes.get_last_error() == 183
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        result = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq LeapSvc.exe"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return "LeapSvc" in result.stdout
-    except Exception:
-        return False
+        yield not exists
+    finally:
+        kernel.CloseHandle(handle)
 
 
-# ------------------------------------------------------------------
-# Windows startup
-# ------------------------------------------------------------------
+def set_startup(enabled: bool, config_dir: Path, target_window: str | None = None) -> None:
+    import winreg
 
-_STARTUP_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-_STARTUP_NAME = "LeapController"
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+        if not enabled:
+            try:
+                winreg.DeleteValue(key, "LeapController")
+            except FileNotFoundError:
+                pass
+            return
+        executable = Path(sys.executable)
+        command = [str(executable)]
+        if not getattr(sys, "frozen", False):
+            windowless = executable.with_name("pythonw.exe")
+            executable = windowless if windowless.is_file() else executable
+            script = app_home() / "run_silent.pyw"
+            command = [str(executable), str(script)] if script.is_file() else [str(executable), "-m", "src.main"]
+        command.extend(("--minimized", "--config", str(config_dir)))
+        if target_window:
+            command.extend(("--window", target_window))
+        winreg.SetValueEx(key, "LeapController", 0, winreg.REG_SZ, subprocess.list2cmdline(command))
 
-
-def add_to_startup(enable: bool, app_path: Optional[str] = None) -> bool:
-    """Add or remove LeapController from Windows startup.
-
-    Parameters
-    ----------
-    enable : bool
-        ``True`` to add, ``False`` to remove.
-    app_path : str, optional
-        Full path to the launcher script.  Defaults to ``run_silent.pyw``
-        in the project root.
-
-    Returns
-    -------
-    bool
-        ``True`` if the operation succeeded.
-    """
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, _STARTUP_KEY, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            if enable:
-                if app_path is None:
-                    # Try to determine the path automatically
-                    project_root = Path(__file__).resolve().parent.parent
-                    app_path = str(project_root / "run_silent.pyw")
-                cmd = f'pythonw "{app_path}"'
-                winreg.SetValueEx(key, _STARTUP_NAME, 0, winreg.REG_SZ, cmd)
-                logger.info("Added to Windows startup: %s", cmd)
-            else:
-                try:
-                    winreg.DeleteValue(key, _STARTUP_NAME)
-                    logger.info("Removed from Windows startup")
-                except FileNotFoundError:
-                    pass  # Already removed
-        return True
-    except OSError as exc:
-        logger.error("Startup registry error: %s", exc)
-        return False
-
-
-# ------------------------------------------------------------------
-# Misc
-# ------------------------------------------------------------------
 
 def get_app_version() -> str:
-    """Return the application version string."""
     return __version__
-
-
-def resource_path(relative_path: str) -> str:
-    """Get the absolute path to a bundled resource.
-
-    Handles both normal execution and PyInstaller one-file bundles.
-    """
-    # PyInstaller stores temp path in _MEIPASS
-    base = getattr(sys, "_MEIPASS", None)
-    if base:
-        return os.path.join(base, relative_path)
-
-    # Normal execution - relative to project root
-    project_root = Path(__file__).resolve().parent.parent
-    return str(project_root / relative_path)
