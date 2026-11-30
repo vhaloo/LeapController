@@ -61,16 +61,24 @@ def dependency_notices(bundle: Path) -> None:
     sources.mkdir()
     # Include the exact LGPL sources used by this bundle and keep modules replaceable.
     for project in ("pynput", "pystray"):
-        release = f"https://pypi.org/pypi/{project}/{metadata.version(project)}/json"
+        version = metadata.version(project)
+        release = f"https://pypi.org/pypi/{project}/{version}/json"
         with urlopen(release, timeout=20) as response:
-            package = next(file for file in json.load(response)["urls"] if file["packagetype"] == "sdist")
-        if not package["url"].startswith("https://files.pythonhosted.org/"):
-            raise RuntimeError(f"Unexpected source host for {project}")
-        with urlopen(package["url"], timeout=20) as response:
+            package = next((file for file in json.load(response)["urls"] if file["packagetype"] == "sdist"), None)
+        if package:
+            url = package["url"]
+            if not url.startswith("https://files.pythonhosted.org/"):
+                raise RuntimeError(f"Unexpected source host for {project}")
+            filename = Path(package["filename"]).name
+        else:
+            # Some releases publish wheels to PyPI and source as a GitHub tag.
+            url = f"https://codeload.github.com/moses-palmer/{project}/tar.gz/refs/tags/v{version}"
+            filename = f"{project}-{version}-source.tar.gz"
+        with urlopen(url, timeout=20) as response:
             source = response.read()
-        if hashlib.sha256(source).hexdigest() != package["digests"]["sha256"]:
+        if package and hashlib.sha256(source).hexdigest() != package["digests"]["sha256"]:
             raise RuntimeError(f"Invalid source archive checksum for {project}")
-        (sources / Path(package["filename"]).name).write_bytes(source)
+        (sources / filename).write_bytes(source)
     path = notices / "README.txt"
     path.write_text(
         "LeapController Windows bundle\n\n"
